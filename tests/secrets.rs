@@ -12,7 +12,10 @@ use dre_agent::{Cloud, Executor, serve_one};
 fn credentials_in_the_environment_never_reach_cloud() {
     const SECRET: &str = "hunter2-warehouse-password";
     // SAFETY: the only test in this binary, set before any thread reads the environment.
-    unsafe { std::env::set_var("DRE_TEST_SECRET", SECRET) };
+    unsafe {
+        std::env::set_var("DRE_TEST_SECRET", SECRET);
+        std::env::set_var("DRE_AGENT_KEY", "agent-key-in-env");
+    }
 
     let fake = FakeCloud::start();
     let p = project();
@@ -37,5 +40,6 @@ fn credentials_in_the_environment_never_reach_cloud() {
         assert!(!text.contains(SECRET), "leaked in {text}");
     }
     let failed = fake.posts_to("/agent/jobs/fail/result")[0].json();
+    // dre never sees the agent's own key either (the fake appends it to its error).
     assert_eq!(failed["error"], "connection refused");
 }

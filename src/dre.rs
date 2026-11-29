@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::cloud::Error;
 
 /// Where `dre` writes, relative to the checkout: kept inside it so it's deleted with it.
-const TARGET: &str = "target";
+pub const TARGET: &str = "target";
 
 /// One Binding's metadata, as Cloud's ledger keeps it.
 #[derive(Debug, Serialize)]
@@ -23,16 +23,11 @@ pub struct Binding {
     pub error_code: Option<String>,
 }
 
-/// One file a Binding's outputs wrote, relative to the checkout.
-pub struct OutputFile {
-    pub path: PathBuf,
-    pub size: u64,
-}
-
 pub struct Run {
     pub status: ExitStatus,
     pub bindings: Vec<Binding>,
-    pub files: Vec<OutputFile>,
+    /// Every file the outputs wrote, relative to the checkout.
+    pub files: Vec<PathBuf>,
 }
 
 impl Run {
@@ -66,6 +61,9 @@ pub fn run(bin: &Path, dir: &Path, report: &str, preview: bool) -> Result<Run, E
     if preview {
         cmd.arg("--no-deliver");
     }
+    // The agent's own key stays with the agent: a job's YAML can't read it with env_var().
+    cmd.env_remove("DRE_AGENT_KEY")
+        .env_remove("DRE_AGENT_ENROL_TOKEN");
     cmd.args(["--target-path", TARGET])
         .stdout(std::io::stderr());
     let status = cmd
@@ -92,10 +90,7 @@ pub fn run(bin: &Path, dir: &Path, report: &str, preview: bool) -> Result<Run, E
             error: r.error,
             error_code: r.error_code,
         });
-        run.files.extend(r.outputs.into_iter().map(|o| OutputFile {
-            path: o.path,
-            size: o.size,
-        }));
+        run.files.extend(r.outputs.into_iter().map(|o| o.path));
     }
     Ok(run)
 }
@@ -106,7 +101,7 @@ fn find_results(dir: &Path, found: &mut Vec<PathBuf>) {
     };
     for e in entries.flatten() {
         let path = e.path();
-        if path.is_dir() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
             find_results(&path, found);
         } else if path.file_name().is_some_and(|n| n == "run_results.json") {
             found.push(path);
@@ -138,5 +133,4 @@ struct ResultSet {
 #[derive(Deserialize)]
 struct RunOutput {
     path: PathBuf,
-    size: u64,
 }

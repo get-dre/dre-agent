@@ -47,14 +47,16 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 - `commit`: the commit Cloud pinned for the job (the head of the workspace's branch). The agent
   fetches just that commit from `repo_url` with its own git credentials.
 - `files`: written into the checkout before `dre` runs. Paths are relative to the project
-  root; an absolute path or one with `..` fails the job.
+  root; an absolute path, `..`, anything under `.git/` or a path through a symlink leading out
+  of the checkout fails the job.
 - `report` and `repo_url` must not start with `-`.
 
 ## Preview outputs: `POST /agent/jobs/{id}/outputs?path=<name>`
 
 Previews only, one call per output file, before the result. `Content-Type:
 application/octet-stream`, `Transfer-Encoding: chunked` (streamed from disk, never buffered).
-`path` is the file name, percent-encoded. Cloud relays the bytes to the browser and keeps
+`path` is the file's path under dre's `target/run/` (`<report>/<set>/runs/<run id>/<file>`),
+percent-encoded. Cloud relays the bytes to the browser and keeps
 nothing. The agent sends nothing when the outputs add up to over 50 MB; the result says
 `failed` then.
 
@@ -85,4 +87,8 @@ output, never the agent's environment.
 - `rows`: the sum of every result set's row count; `bindings` come from `dre`'s
   `run_results.json` files.
 - `error`: the first Binding's error, else a short agent-side reason.
-- `outputs`: what the preview streamed; empty for a run.
+- `outputs`: what the preview streamed (`name` as in the upload's `path`); empty for a run.
+
+The agent retries a failed result post three times, 5 seconds apart, then drops it; Cloud should
+time out a job it handed out and got no result for. `dre` and `git` run without the agent's own
+`DRE_AGENT_KEY` and `DRE_AGENT_ENROL_TOKEN` in their environment.

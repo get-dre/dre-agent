@@ -25,7 +25,7 @@ status=succeeded; error=null; code=0
 case "$mode" in
   big) head -c 2000 /dev/zero > "$run/ar_aging_emea.xlsx" ;;
   fail) echo "secret is $DRE_TEST_SECRET"; echo "secret is $DRE_TEST_SECRET" >&2
-        status=failed; error='"connection refused"'; code=1 ;;
+        status=failed; error="\"connection refused${DRE_AGENT_KEY}\""; code=1 ;;
   *) printf 'preview bytes' > "$run/ar_aging_emea.xlsx" ;;
 esac
 outputs='[]'
