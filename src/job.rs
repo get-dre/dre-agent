@@ -1,0 +1,206 @@
+//! One job: check out the project at Cloud's commit, write the self-serve YAML into it, run
+//! `dre`, stream a preview's outputs, and report metadata. The checkout is a temp dir, deleted
+//! when the job ends, whatever happened.
+
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::cloud::{Cloud, Error};
+use crate::dre::{self, Binding};
+
+/// The default preview transit cap: 50 MB of outputs per preview.
+pub const PREVIEW_CAP: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub kind: Kind,
+    /// Where the analyst project lives; the agent fetches it with its own git credentials.
+    pub repo_url: String,
+    /// The commit Cloud pinned for this job (the head of the workspace's branch).
+    pub commit: String,
+    /// What `dre run --select` gets: the report's name.
+    pub report: String,
+    /// The self-serve YAML, written into the checkout before `dre` runs.
+    #[serde(default)]
+    pub files: Vec<File>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// `dre run --no-deliver`: render everything, deliver nothing, stream the outputs to Cloud.
+    Preview,
+    /// `dre run`: deliver from inside the network, report metadata only.
+    Run,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct File {
+    /// Relative to the project root.
+    pub path: String,
+    pub content: String,
+}
+
+/// What the agent tells Cloud about a job: metadata, never rows.
+#[derive(Debug, Default, Serialize)]
+pub struct JobResult {
+    pub outcome: String,
+    pub started_at: String,
+    pub duration_ms: u64,
+    /// Rows over every query of every Binding.
+    pub rows: u64,
+    pub error: Option<String>,
+    pub bindings: Vec<Binding>,
+    /// The preview outputs streamed to Cloud (none for a run).
+    pub outputs: Vec<Output>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Output {
+    pub name: String,
+    pub size: u64,
+}
+
+pub struct Executor {
+    pub dre_bin: PathBuf,
+    pub preview_cap: u64,
+    /// The pause between tries at posting a result.
+    pub retry_after: Duration,
+}
+
+impl Executor {
+    pub fn new(dre_bin: impl Into<PathBuf>) -> Self {
+        Executor {
+            dre_bin: dre_bin.into(),
+            preview_cap: PREVIEW_CAP,
+            retry_after: Duration::from_secs(5),
+        }
+    }
+
+    /// Run the job and post its result. Errors only when Cloud can't be reached; a failing
+    /// job is a `failed` result.
+    pub fn execute(&self, job: &Job, cloud: &Cloud) -> Result<(), Error> {
+        let started_at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let clock = Instant::now();
+        let mut result = self.attempt(job, cloud).unwrap_or_else(|e| JobResult {
+            outcome: "failed".into(),
+            error: Some(e.to_string()),
+            ..JobResult::default()
+        });
+        result.started_at = started_at;
+        result.duration_ms = clock.elapsed().as_millis() as u64;
+        // The ledger needs every result: retry a few times before giving the job up.
+        let mut tries = 0;
+        loop {
+            match cloud.post_result(&job.id, &result) {
+                Err(e) if tries < 3 => {
+                    tries += 1;
+                    eprintln!("dre-agent: posting job {}'s result: {e}; retrying", job.id);
+                    std::thread::sleep(self.retry_after);
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn attempt(&self, job: &Job, cloud: &Cloud) -> Result<JobResult, Error> {
+        if job.report.starts_with('-') {
+            return Err(format!("refused job {}: bad report {}", job.id, job.report).into());
+        }
+        let checkout = tempfile::Builder::new().prefix("dre-agent-").tempdir()?;
+        let dir = &checkout.path().canonicalize()?;
+        fetch(dir, &job.repo_url, &job.commit)?;
+        // Only this run's results count, not any committed with the project.
+        let _ = std::fs::remove_dir_all(dir.join(dre::TARGET));
+        for f in &job.files {
+            let refused = || format!("refused file {}: not inside the project", f.path);
+            let rel = Path::new(&f.path);
+            let parent = rel.parent().ok_or_else(refused)?;
+            if !plain(rel) || rel.starts_with(".git") {
+                return Err(refused().into());
+            }
+            std::fs::create_dir_all(dir.join(parent))?;
+            // A symlinked folder in the project must not lead outside it.
+            if !dir.join(parent).canonicalize()?.starts_with(dir) || dir.join(rel).is_symlink() {
+                return Err(refused().into());
+            }
+            std::fs::write(dir.join(rel), &f.content)?;
+        }
+
+        let run = dre::run(&self.dre_bin, dir, &job.report, job.kind == Kind::Preview)?;
+        let mut result = JobResult {
+            outcome: run.outcome(),
+            rows: run.bindings.iter().map(|b| b.rows).sum(),
+            error: run.error(),
+            bindings: run.bindings,
+            ..JobResult::default()
+        };
+        if job.kind == Kind::Preview {
+            let mut files = Vec::new();
+            for f in &run.files {
+                let path = dir.join(f).canonicalize()?;
+                if !plain(f) || !path.starts_with(dir) {
+                    let e = format!("refused output {}: outside the checkout", f.display());
+                    return Err(e.into());
+                }
+                // The name Cloud shows: the path under target/run, so names don't collide.
+                let run_dir = Path::new(dre::TARGET).join("run");
+                let name = f.strip_prefix(&run_dir).unwrap_or(f);
+                files.push((
+                    name.to_string_lossy().to_string(),
+                    path.metadata()?.len(),
+                    path,
+                ));
+            }
+            let total: u64 = files.iter().map(|f| f.1).sum();
+            if total > self.preview_cap {
+                result.outcome = "failed".into();
+                result.error = Some(format!(
+                    "preview outputs are {total} bytes, over the {} byte transit cap",
+                    self.preview_cap
+                ));
+                return Ok(result);
+            }
+            for (name, size, path) in files {
+                cloud.upload_output(&job.id, &name, std::fs::File::open(path)?)?;
+                result.outputs.push(Output { name, size });
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Relative, with no `..`, `.` or root.
+fn plain(path: &Path) -> bool {
+    path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Fetch just `commit` into an empty `dir`, with whatever git credentials the agent has.
+fn fetch(dir: &Path, url: &str, commit: &str) -> Result<(), Error> {
+    let steps: [&[&str]; 3] = [
+        &["init", "--quiet"],
+        &["fetch", "--quiet", "--depth", "1", "--", url, commit],
+        &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+    ];
+    for args in steps {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("DRE_AGENT_KEY")
+            .env_remove("DRE_AGENT_ENROL_TOKEN")
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}

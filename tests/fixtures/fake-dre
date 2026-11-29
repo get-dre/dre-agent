@@ -1,0 +1,41 @@
+#!/bin/sh
+# A stand-in for `dre run` in the tests. The self-serve YAML in the checkout steers it:
+#   log: <file>   append the working directory and arguments to <file>
+#   mode: ok | big | fail | crash
+set -e
+yaml=$(cat reports/self_serve/*.yml)
+log=$(printf '%s\n' "$yaml" | sed -n 's/^log: //p')
+mode=$(printf '%s\n' "$yaml" | sed -n 's/^mode: //p')
+[ -n "$log" ] && printf 'cwd=%s\nargs=%s\n' "$PWD" "$*" >> "$log"
+
+target=target
+while [ $# -gt 0 ]; do
+  [ "$1" = "--target-path" ] && target=$2
+  shift
+done
+
+if [ "$mode" = crash ]; then
+  echo "boom: password=$DRE_TEST_SECRET" >&2
+  exit 2
+fi
+
+run="$target/run/ar_aging_emea/default/runs/r1"
+mkdir -p "$run"
+status=succeeded; error=null; code=0
+case "$mode" in
+  big) head -c 2000 /dev/zero > "$run/ar_aging_emea.xlsx" ;;
+  fail) echo "secret is $DRE_TEST_SECRET"; echo "secret is $DRE_TEST_SECRET" >&2
+        status=failed; error="\"connection refused${DRE_AGENT_KEY}\""; code=1 ;;
+  *) printf 'preview bytes' > "$run/ar_aging_emea.xlsx" ;;
+esac
+outputs='[]'
+[ -f "$run/ar_aging_emea.xlsx" ] && outputs="[{\"path\": \"$run/ar_aging_emea.xlsx\", \"size\": $(wc -c < "$run/ar_aging_emea.xlsx" | tr -d ' ')}]"
+cat > "$run/run_results.json" <<JSON
+{"schema_version": "dre/run-results/v2", "run_id": "r1", "report": "ar_aging_emea", "set": null,
+ "status": "$status", "error": $error, "error_code": null, "started_at": "2026-11-29T01:00:00Z",
+ "duration_ms": 1200,
+ "result_sets": [{"name": "Aging", "query": "aging", "connection": "wh", "rows": 40, "columns": ["a"]},
+                 {"name": "Totals", "query": "totals", "connection": "wh", "rows": 2, "columns": ["a"]}],
+ "outputs": $outputs}
+JSON
+exit $code
