@@ -49,7 +49,7 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 - `files`: written into the checkout before `dre` runs. Paths are relative to the project
   root; an absolute path, `..`, anything under `.git/` or a path through a symlink leading out
   of the checkout fails the job.
-- `report` and `repo_url` must not start with `-`.
+- `report` must not start with `-`.
 
 ## Preview outputs: `POST /agent/jobs/{id}/outputs?path=<name>`
 
