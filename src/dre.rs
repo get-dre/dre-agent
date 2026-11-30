@@ -64,8 +64,37 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// The most diagnostics a validate sends Cloud.
 pub const MAX_DIAGNOSTICS: usize = 500;
+/// The most characters of each diagnostic field (`message`, `code`, `path`) sent to Cloud.
 pub const MAX_MESSAGE: usize = 2000;
+
+/// The agent's own secrets, kept out of `dre`'s and `git`'s environment.
+pub const AGENT_SECRETS: [&str; 3] = [
+    "DRE_AGENT_KEY",
+    "DRE_AGENT_ENROL_TOKEN",
+    "DRE_AGENT_KEY_FILE",
+];
+
+/// `bin` in `dir` without the agent's own secrets or the git credentials it fetches with
+/// (`GIT_CONFIG*`): a job's YAML can't read them with env_var().
+fn command(bin: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir);
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| k.starts_with("GIT_CONFIG")) {
+            cmd.env_remove(k);
+        }
+    }
+    for k in AGENT_SECRETS {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+fn cut(s: String) -> String {
+    s.chars().take(MAX_MESSAGE).collect()
+}
 
 /// What `dre validate --json` said.
 pub struct Validation {
@@ -98,14 +127,12 @@ impl Validation {
 /// `dre validate --json --live --select <report>...` in `dir`. Stdout is the JSON document;
 /// stderr goes to the agent's stderr.
 pub fn validate(bin: &Path, dir: &Path, reports: &[String]) -> Result<Validation, Error> {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(dir).args(["validate", "--json", "--live"]);
+    let mut cmd = command(bin, dir);
+    cmd.args(["validate", "--json", "--live"]);
     for r in reports {
         cmd.args(["--select", r]);
     }
-    cmd.env_remove("DRE_AGENT_KEY")
-        .env_remove("DRE_AGENT_ENROL_TOKEN")
-        .stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::inherit());
     let out = cmd
         .output()
         .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
@@ -123,10 +150,15 @@ fn read_validation(status: ExitStatus, stdout: &[u8]) -> Validation {
             .take(MAX_DIAGNOSTICS)
             .map(|d| Diagnostic {
                 report: None,
-                path: d.file,
-                severity: d.severity,
-                code: d.code,
-                message: d.message.chars().take(MAX_MESSAGE).collect(),
+                path: d.file.map(cut),
+                severity: if d.severity == "warning" {
+                    "warning"
+                } else {
+                    "error"
+                }
+                .into(),
+                code: d.code.map(cut),
+                message: cut(d.message),
             })
             .collect()
     });
@@ -172,7 +204,8 @@ impl Schedule {
             .into_iter()
             .flatten()
             .filter_map(|o| o["invocation"]["argv"].as_array())
-            .map(|argv| argv.iter().skip(1).filter_map(|a| a.as_str()).collect())
+            // An argv with a non-string entry matches no command.
+            .filter_map(|argv| argv.iter().skip(1).map(|a| a.as_str()).collect())
             .collect()
     }
 }
@@ -186,9 +219,8 @@ pub fn schedule_ls(
     to: Option<&str>,
     split: bool,
 ) -> Result<Schedule, Error> {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(dir)
-        .args(["schedule", "ls", "--output", "json"]);
+    let mut cmd = command(bin, dir);
+    cmd.args(["schedule", "ls", "--output", "json"]);
     if split {
         cmd.arg("--split");
     }
@@ -199,9 +231,7 @@ pub fn schedule_ls(
     if let Some(to) = to {
         cmd.arg(format!("--to={to}"));
     }
-    cmd.env_remove("DRE_AGENT_KEY")
-        .env_remove("DRE_AGENT_ENROL_TOKEN")
-        .stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::inherit());
     let out = cmd
         .output()
         .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
@@ -216,33 +246,10 @@ pub fn schedule_ls(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diagnostics_are_capped_and_messages_truncated() {
-        let one = format!(
-            r#"{{"severity":"warning","code":"c","message":"{}","file":null,"line":3}}"#,
-            "é".repeat(MAX_MESSAGE + 5)
-        );
-        let many = vec![one; MAX_DIAGNOSTICS + 1].join(",");
-        let doc = format!(r#"{{"errors":0,"diagnostics":[{many}]}}"#);
-        let status = Command::new("true").status().unwrap();
-        let v = read_validation(status, doc.as_bytes());
-        let list = v.document.unwrap();
-        assert_eq!(list.len(), MAX_DIAGNOSTICS);
-        assert_eq!(list[0].message.chars().count(), MAX_MESSAGE);
-    }
-}
-
 /// `dre <args> --target-path target` in `dir`. Its console output goes to the agent's stderr.
 pub fn run(bin: &Path, dir: &Path, args: &[String]) -> Result<Run, Error> {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(dir).args(args);
-    // The agent's own key stays with the agent: a job's YAML can't read it with env_var().
-    cmd.env_remove("DRE_AGENT_KEY")
-        .env_remove("DRE_AGENT_ENROL_TOKEN");
+    let mut cmd = command(bin, dir);
+    cmd.args(args);
     cmd.args(["--target-path", TARGET])
         .stdout(std::io::stderr());
     let status = cmd
@@ -312,4 +319,51 @@ struct ResultSet {
 #[derive(Deserialize)]
 struct RunOutput {
     path: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_are_capped_and_messages_truncated() {
+        let one = format!(
+            r#"{{"severity":"warning","code":"c","message":"{}","file":null,"line":3}}"#,
+            "é".repeat(MAX_MESSAGE + 5)
+        );
+        let many = vec![one; MAX_DIAGNOSTICS + 1].join(",");
+        let doc = format!(r#"{{"errors":0,"diagnostics":[{many}]}}"#);
+        let status = Command::new("true").status().unwrap();
+        let v = read_validation(status, doc.as_bytes());
+        let list = v.document.unwrap();
+        assert_eq!(list.len(), MAX_DIAGNOSTICS);
+        assert_eq!(list[0].message.chars().count(), MAX_MESSAGE);
+    }
+
+    #[test]
+    fn severities_are_error_or_warning_and_every_field_is_capped() {
+        let long = "x".repeat(MAX_MESSAGE + 5);
+        let doc = format!(
+            r#"{{"errors":1,"diagnostics":[{{"severity":"fatal","code":"{long}","message":"m","file":"{long}"}}]}}"#
+        );
+        let status = Command::new("false").status().unwrap();
+        let d = &read_validation(status, doc.as_bytes()).document.unwrap()[0];
+        assert_eq!(d.severity, "error");
+        assert_eq!(d.code.as_ref().unwrap().len(), MAX_MESSAGE);
+        assert_eq!(d.path.as_ref().unwrap().len(), MAX_MESSAGE);
+    }
+
+    #[test]
+    fn an_argv_with_a_non_string_entry_matches_no_command() {
+        let status = Command::new("true").status().unwrap();
+        let document = serde_json::json!({"occurrences": [
+            {"invocation": {"argv": ["dre", "build", 1, "x"]}},
+            {"invocation": {"argv": ["dre", "build", "y"]}},
+        ]});
+        let s = Schedule {
+            status,
+            document: Some(document),
+        };
+        assert_eq!(s.commands(), vec![vec!["build", "y"]]);
+    }
 }

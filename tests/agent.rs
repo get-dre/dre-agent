@@ -478,3 +478,91 @@ fn a_scheduled_job_with_a_command_not_in_the_schedules_is_refused() {
     assert!(!log.contains("args=run"), "{log}");
     assert!(!log.contains("args=build"), "{log}");
 }
+
+#[test]
+fn a_validate_that_also_names_a_report_is_refused() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let mut j = validate_job("job_v6", &p, &format!("log: {}\n", log.display()), &["a"]);
+    j["report"] = "a".into();
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    assert!(!log.exists(), "dre never ran");
+    let result = fake.posts_to("/agent/jobs/job_v6/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+}
+
+#[test]
+fn a_job_the_agent_cannot_read_still_gets_a_failed_result() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let mut j = job("bad1", "teleport", &p, "mode: ok\n");
+    j["reports"] = "not a list".into();
+    fake.queue(j);
+    fake.queue(job("good1", "run", &p, "mode: ok\n"));
+    let once = Cloud::new(&fake.url, "key-abc").with_wait(Duration::ZERO);
+
+    assert_eq!(dre_agent::serve_once(&once, &executor()).unwrap(), 2);
+
+    let bad = fake.posts_to("/agent/jobs/bad1/result")[0].json();
+    assert_eq!(bad["outcome"], "failed");
+    assert!(bad["error"].as_str().unwrap().contains("refused job bad1"));
+    assert_eq!(
+        fake.posts_to("/agent/jobs/good1/result")[0].json()["outcome"],
+        "succeeded"
+    );
+}
+
+#[test]
+fn a_scheduled_job_says_why_when_dre_cannot_list_the_schedules() {
+    let fake = FakeCloud::start();
+    let p = common::project_with(&[("reports/self_serve/ar_aging_emea.yml", "mode: nodoc\n")]);
+    fake.queue(scheduled_job("n1", &p, &["build", "--schedule", "nightly"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let r = fake.posts_to("/agent/jobs/n1/result")[0].json();
+    assert_eq!(r["outcome"], "failed");
+    assert!(
+        r["error"].as_str().unwrap().contains("dre schedule ls"),
+        "{r}"
+    );
+}
+
+#[test]
+fn dre_runs_without_the_agents_key_file_or_git_credentials_in_its_environment() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    fake.queue(job(
+        "e1",
+        "run",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    ));
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "env-key")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "git-secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("env=|\n"), "{log}");
+}
+
+#[test]
+fn an_unknown_argument_exits_non_zero_without_polling() {
+    let fake = FakeCloud::start();
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "k")
+        .arg("--onse")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(fake.seen().is_empty());
+}

@@ -35,7 +35,12 @@ fn main() {
         println!("dre-agent {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let once = std::env::args().any(|a| a == "--once");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(a) = args.iter().find(|a| *a != "--once") {
+        eprintln!("dre-agent: unknown argument {a}\n\n{USAGE}");
+        std::process::exit(2);
+    }
+    let once = !args.is_empty();
     if let Err(e) = serve(once) {
         eprintln!("dre-agent: {e}");
         std::process::exit(1);

@@ -7,7 +7,8 @@ set -e
 yaml=$(cat reports/self_serve/*.yml)
 log=$(printf '%s\n' "$yaml" | sed -n 's/^log: //p')
 mode=$(printf '%s\n' "$yaml" | sed -n 's/^mode: //p')
-[ -n "$log" ] && printf 'cwd=%s\nargs=%s\n' "$PWD" "$*" >> "$log"
+[ -n "$log" ] && printf 'cwd=%s\nargs=%s\nenv=%s|%s\n' "$PWD" "$*" \
+  "${DRE_AGENT_KEY_FILE:-}" "${GIT_CONFIG_VALUE_0:-}" >> "$log"
 
 cmd=$1
 all=" $* "

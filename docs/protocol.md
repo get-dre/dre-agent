@@ -117,9 +117,10 @@ A `validate` job's result has the usual fields plus `validation`, with empty `bi
 
 Mapped from the `diagnostics` of `dre validate --json` (`dre/validate/v1`): `path` is its
 `file` (project-relative, `/`-separated; null when none), `severity` is `error` or `warning`,
-`code` and `message` are as `dre` gives them. Its `line` is dropped. `dre`'s diagnostics don't
+`code` and `message` are as `dre` gives them (any other `severity` is sent as `error`). Its
+`line` is dropped. `dre`'s diagnostics don't
 name a report, so `report` is always null. Nothing else of `dre`'s output is sent. At most 500
-entries, each message cut to 2000 characters.
+entries, each `message`, `code` and `path` cut to 2000 characters.
 
 ## Schedules
 
@@ -139,11 +140,16 @@ own commit, and a written file could add a schedule.
 without its leading `dre`. Before running, the agent lists this commit's schedules itself
 (`dre schedule ls --output json` over now minus 1 day to now plus 1 day, whole and with
 `--split`) and refuses unless `command` equals one occurrence's `argv[1..]` exactly: `outcome`
-`failed`, `error` `command not in this commit's schedules`, and `dre` never runs it. Otherwise
+`failed`, `error` `command not in this commit's schedules` (or `dre schedule ls <exit status>`
+when `dre` can't list them), and `dre` never runs it. An occurrence whose `argv` holds anything
+but strings matches no command. Otherwise
 it runs `dre <command...> --target-path target` like a `run` job (it delivers) and the result
 has `bindings` and `rows` from the `run_results.json` files. No outputs are streamed.
 The `DRE_RUN_AT` and `DRE_RUN_DATE` of the occurrence are not set; `dre` uses the current time.
 
 The agent retries a failed result post three times, 5 seconds apart, then drops it; Cloud should
-time out a job it handed out and got no result for. `dre` and `git` run without the agent's own
-`DRE_AGENT_KEY` and `DRE_AGENT_ENROL_TOKEN` in their environment.
+time out a job it handed out and got no result for. A job the agent can't read (an unknown
+`kind`, a field of the wrong type) still gets a `failed` result, `error` starting `refused job`,
+when it has an `id`. `dre` and `git` run without the agent's own `DRE_AGENT_KEY`,
+`DRE_AGENT_ENROL_TOKEN` and `DRE_AGENT_KEY_FILE` in their environment, and `dre` also without
+the `GIT_CONFIG*` variables the agent fetches with.

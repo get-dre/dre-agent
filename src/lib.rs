@@ -11,8 +11,17 @@ pub use job::{Executor, Job, JobResult, Kind, PREVIEW_CAP};
 
 /// Wait for one job and run it. `Ok(false)` when Cloud had none within the wait.
 pub fn serve_one(cloud: &Cloud, executor: &Executor) -> Result<bool, Error> {
-    let Some(job) = cloud.next_job()? else {
+    let Some(raw) = cloud.next_job()? else {
         return Ok(false);
+    };
+    let job = match serde_json::from_value::<Job>(raw.clone()) {
+        Ok(job) => job,
+        Err(e) => {
+            let id = raw["id"].as_str().ok_or("Cloud sent a job with no id")?;
+            eprintln!("dre-agent: job {id}: refused: {e}");
+            executor.refuse(id, &e.to_string(), cloud)?;
+            return Ok(true);
+        }
     };
     eprintln!("dre-agent: job {} ({:?})", job.id, job.kind);
     executor.execute(&job, cloud)?;
@@ -20,7 +29,7 @@ pub fn serve_one(cloud: &Cloud, executor: &Executor) -> Result<bool, Error> {
 }
 
 /// Run every job Cloud has, then stop: `Ok(n)` once Cloud answers 204 (`n` jobs ran). For a
-/// For a scheduler that runs the agent on a timer instead of keeping it alive (`--once`).
+/// scheduler that runs the agent on a timer instead of keeping it alive (`--once`).
 pub fn serve_once(cloud: &Cloud, executor: &Executor) -> Result<usize, Error> {
     let mut ran = 0;
     while serve_one(cloud, executor)? {

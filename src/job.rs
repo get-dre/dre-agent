@@ -117,13 +117,28 @@ impl Executor {
         });
         result.started_at = started_at;
         result.duration_ms = clock.elapsed().as_millis() as u64;
-        // The ledger needs every result: retry a few times before giving the job up.
+        self.post(&job.id, &result, cloud)
+    }
+
+    /// Post a failed result for a job the agent could not read, so Cloud isn't left waiting.
+    pub fn refuse(&self, id: &str, why: &str, cloud: &Cloud) -> Result<(), Error> {
+        let result = JobResult {
+            outcome: "failed".into(),
+            started_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+            error: Some(format!("refused job {id}: {why}")),
+            ..JobResult::default()
+        };
+        self.post(id, &result, cloud)
+    }
+
+    /// The ledger needs every result: retry a few times before giving the job up.
+    fn post(&self, id: &str, result: &JobResult, cloud: &Cloud) -> Result<(), Error> {
         let mut tries = 0;
         loop {
-            match cloud.post_result(&job.id, &result) {
+            match cloud.post_result(id, result) {
                 Err(e) if tries < 3 => {
                     tries += 1;
-                    eprintln!("dre-agent: posting job {}'s result: {e}; retrying", job.id);
+                    eprintln!("dre-agent: posting job {id}'s result: {e}; retrying");
                     std::thread::sleep(self.retry_after);
                 }
                 done => return done,
@@ -133,8 +148,12 @@ impl Executor {
 
     fn attempt(&self, job: &Job, cloud: &Cloud) -> Result<JobResult, Error> {
         let names: Vec<&String> = match job.kind {
-            Kind::Validate if job.reports.is_empty() => {
-                return Err(format!("refused job {}: no reports", job.id).into());
+            Kind::Validate if job.reports.is_empty() || job.report.is_some() => {
+                let e = format!(
+                    "refused job {}: a validate has reports and no report",
+                    job.id
+                );
+                return Err(e.into());
             }
             Kind::Validate => job.reports.iter().collect(),
             Kind::ScheduleLs | Kind::Scheduled => Vec::new(),
@@ -272,6 +291,9 @@ impl Executor {
         let (from, to) = (stamp(now - day), stamp(now + day));
         for split in [false, true] {
             let ls = dre::schedule_ls(&self.dre_bin, dir, Some(&from), Some(&to), split)?;
+            if ls.document.is_none() {
+                return Err(format!("dre schedule ls {}", ls.status).into());
+            }
             if ls.commands().iter().any(|c| c == &job.command) {
                 return Ok(());
             }
@@ -293,12 +315,12 @@ fn fetch(dir: &Path, url: &str, commit: &str) -> Result<(), Error> {
         &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
     ];
     for args in steps {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env_remove("DRE_AGENT_KEY")
-            .env_remove("DRE_AGENT_ENROL_TOKEN")
-            .output()?;
+        let mut git = Command::new("git");
+        git.args(args).current_dir(dir);
+        for k in dre::AGENT_SECRETS {
+            git.env_remove(k);
+        }
+        let out = git.output()?;
         if !out.status.success() {
             return Err(format!(
                 "git {} failed: {}",
