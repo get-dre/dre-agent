@@ -18,6 +18,8 @@ Environment:
   DRE_AGENT_KEY_FILE     where the key is kept (default: ~/.dre-agent/key)
   DRE_AGENT_NAME         the name Cloud shows (default: the host name)
   DRE_BIN                the dre binary (default: dre on PATH)
+  DRE_AGENT_GIT_TIMEOUT_SECS  longest a git fetch or checkout may take (default: 300)
+  DRE_AGENT_JOB_TIMEOUT_SECS  longest each dre invocation may take (default: 3600)
 Warehouse and delivery credentials are read by dre from this environment and never leave it.";
 
 fn main() {
@@ -74,7 +76,17 @@ fn serve(once: bool) -> Result<(), Error> {
         }
     };
     let cloud = Cloud::new(&base, &key);
-    let executor = Executor::new(env("DRE_BIN").unwrap_or_else(|| "dre".into()));
+    let mut executor = Executor::new(env("DRE_BIN").unwrap_or_else(|| "dre".into()));
+    for (key, limit) in [
+        ("DRE_AGENT_GIT_TIMEOUT_SECS", &mut executor.git_timeout),
+        ("DRE_AGENT_JOB_TIMEOUT_SECS", &mut executor.job_timeout),
+    ] {
+        if let Some(v) = env(key) {
+            let secs = v.parse::<u64>().ok().filter(|s| *s > 0);
+            let secs = secs.ok_or(format!("{key} must be a whole number of seconds above 0"))?;
+            *limit = Duration::from_secs(secs);
+        }
+    }
     if once {
         let cloud = cloud.with_wait(Duration::ZERO);
         let ran = serve_once(&cloud, &executor)?;

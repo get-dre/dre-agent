@@ -3,6 +3,7 @@
 #   log: <file>   append the working directory and arguments to <file>
 #   mode: ok | big | fail | crash | invalid (for `dre validate`: ok has one warning)
 #         | huge | nodoc (for `dre schedule ls`)
+#         | sleep (hang for 30 s, in a child process, for every command)
 set -e
 yaml=$(cat reports/self_serve/*.yml)
 log=$(printf '%s\n' "$yaml" | sed -n 's/^log: //p')
@@ -22,6 +23,8 @@ if [ "$mode" = crash ]; then
   echo "boom: password=$DRE_TEST_SECRET" >&2
   exit 2
 fi
+
+[ "$mode" = sleep ] && sleep 30
 
 if [ "$cmd" = schedule ]; then
   [ "$mode" = nodoc ] && exit 3

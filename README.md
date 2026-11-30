@@ -33,6 +33,18 @@ The image bundles a pinned `dre`, `0.14.0-alpha.1` by default:
 `docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.1 .`
 Self-serve reports built on `extends:` need `dre` 0.14.0 or later; until 0.14.0 is out the image uses the pre-release `0.14.0-alpha.1`.
 
+## Time limits
+
+A hung warehouse or git server can't block the agent forever. When a child outlives its limit,
+the agent kills it and everything it started, and posts the job as `timed_out`.
+
+| Variable | Default | Limit on |
+| --- | --- | --- |
+| `DRE_AGENT_GIT_TIMEOUT_SECS` | `300` | each git step of the checkout (fetch, checkout) |
+| `DRE_AGENT_JOB_TIMEOUT_SECS` | `3600` | each `dre` invocation (run, validate, schedule ls) |
+
+Unix only (the image is Linux): the child runs in its own process group, which is killed whole.
+
 ## Run it from a scheduler: `--once`
 
 `dre-agent --once` polls Cloud without waiting (`GET /agent/jobs?wait=0s`), runs every job it

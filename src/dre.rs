@@ -1,7 +1,9 @@
 //! Running the `dre` CLI and reading what it did from its `run_results.json` files.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +94,68 @@ fn command(bin: &Path, dir: &Path) -> Command {
     cmd
 }
 
+/// A child that outlived its time limit and was killed, with its whole process group.
+#[derive(Debug)]
+pub struct TimedOut {
+    pub what: &'static str,
+    pub limit: Duration,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} timed out after {} s",
+            self.what,
+            self.limit.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Run `cmd` to its end, or kill it and everything it started once `limit` has passed
+/// (`TimedOut`). The caller sets stdout and stderr: a piped stdout is returned in the output.
+pub fn wait(cmd: &mut Command, what: &'static str, limit: Duration) -> Result<Output, Error> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let child = cmd.spawn().map_err(|e| {
+        format!(
+            "could not start {}: {e}",
+            cmd.get_program().to_string_lossy()
+        )
+    })?;
+    let (done, finished) = mpsc::channel::<()>();
+    let pid = child.id();
+    // The watchdog kills the group on the deadline; it's told to stand down when the child ends.
+    let watchdog = std::thread::spawn(move || {
+        finished.recv_timeout(limit).is_err() && {
+            kill_group(pid);
+            true
+        }
+    });
+    let out = Child::wait_with_output(child);
+    let _ = done.send(());
+    if watchdog.join().unwrap_or(false) {
+        return Err(TimedOut { what, limit }.into());
+    }
+    Ok(out?)
+}
+
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_group(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .status();
+}
+
 fn cut(s: String) -> String {
     s.chars().take(MAX_MESSAGE).collect()
 }
@@ -126,16 +190,19 @@ impl Validation {
 
 /// `dre validate --json --live --select <report>...` in `dir`. Stdout is the JSON document;
 /// stderr goes to the agent's stderr.
-pub fn validate(bin: &Path, dir: &Path, reports: &[String]) -> Result<Validation, Error> {
+pub fn validate(
+    bin: &Path,
+    dir: &Path,
+    reports: &[String],
+    timeout: Duration,
+) -> Result<Validation, Error> {
     let mut cmd = command(bin, dir);
     cmd.args(["validate", "--json", "--live"]);
     for r in reports {
         cmd.args(["--select", r]);
     }
-    cmd.stderr(std::process::Stdio::inherit());
-    let out = cmd
-        .output()
-        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let out = wait(&mut cmd, "dre", timeout)?;
     Ok(read_validation(out.status, &out.stdout))
 }
 
@@ -218,6 +285,7 @@ pub fn schedule_ls(
     from: Option<&str>,
     to: Option<&str>,
     split: bool,
+    timeout: Duration,
 ) -> Result<Schedule, Error> {
     let mut cmd = command(bin, dir);
     cmd.args(["schedule", "ls", "--output", "json"]);
@@ -231,10 +299,8 @@ pub fn schedule_ls(
     if let Some(to) = to {
         cmd.arg(format!("--to={to}"));
     }
-    cmd.stderr(std::process::Stdio::inherit());
-    let out = cmd
-        .output()
-        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let out = wait(&mut cmd, "dre", timeout)?;
     let document = out
         .status
         .success()
@@ -247,14 +313,13 @@ pub fn schedule_ls(
 }
 
 /// `dre <args> --target-path target` in `dir`. Its console output goes to the agent's stderr.
-pub fn run(bin: &Path, dir: &Path, args: &[String]) -> Result<Run, Error> {
+pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result<Run, Error> {
     let mut cmd = command(bin, dir);
     cmd.args(args);
     cmd.args(["--target-path", TARGET])
-        .stdout(std::io::stderr());
-    let status = cmd
-        .status()
-        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+        .stdout(std::io::stderr())
+        .stderr(Stdio::inherit());
+    let status = wait(&mut cmd, "dre", timeout)?.status;
 
     let mut found = Vec::new();
     find_results(&dir.join(TARGET).join("run"), &mut found);

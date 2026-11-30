@@ -566,3 +566,54 @@ fn an_unknown_argument_exits_non_zero_without_polling() {
     assert!(!out.status.success());
     assert!(fake.seen().is_empty());
 }
+
+fn timed_out_result(fake: &FakeCloud, id: &str) -> serde_json::Value {
+    fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json()
+}
+
+#[test]
+fn a_dre_that_hangs_is_killed_with_its_children_and_the_job_times_out() {
+    for kind in ["run", "preview", "validate"] {
+        let fake = FakeCloud::start();
+        let p = project();
+        let id = format!("job_t_{kind}");
+        let mut j = job(&id, kind, &p, "mode: sleep\n");
+        if kind == "validate" {
+            j["report"] = serde_json::Value::Null;
+            j["reports"] = serde_json::json!(["a"]);
+        }
+        fake.queue(j);
+        let mut exec = executor();
+        exec.job_timeout = Duration::from_secs(1);
+
+        let started = std::time::Instant::now();
+        assert!(serve_one(&cloud(&fake), &exec).unwrap());
+        // The fake dre's `sleep 30` child holds the pipes: only a group kill returns this fast.
+        assert!(started.elapsed() < Duration::from_secs(5), "{kind} hung");
+
+        let result = timed_out_result(&fake, &id);
+        assert_eq!(result["outcome"], "timed_out", "{kind}");
+        assert_eq!(result["error"], "dre timed out after 1 s", "{kind}");
+    }
+}
+
+#[test]
+fn a_git_fetch_that_hangs_times_out() {
+    // A server that accepts and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake = FakeCloud::start();
+    let p = project();
+    let mut j = job("job_g", "run", &p, "mode: ok\n");
+    j["repo_url"] = format!("http://{}/x.git", silent.local_addr().unwrap()).into();
+    fake.queue(j);
+    let mut exec = executor();
+    exec.git_timeout = Duration::from_secs(1);
+
+    let started = std::time::Instant::now();
+    assert!(serve_one(&cloud(&fake), &exec).unwrap());
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let result = timed_out_result(&fake, "job_g");
+    assert_eq!(result["outcome"], "timed_out");
+    assert_eq!(result["error"], "git timed out after 1 s");
+}
