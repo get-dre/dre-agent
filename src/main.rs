@@ -1,12 +1,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dre_agent::{Cloud, Error, Executor, serve_one};
+use dre_agent::{Cloud, Error, Executor, serve_once, serve_one};
 
 const USAGE: &str = "\
 dre-agent: runs DRE Cloud jobs inside your network with the dre CLI.
 
-Usage: dre-agent
+Usage: dre-agent [--once]
+
+  --once  poll without waiting, run every job Cloud has, then exit 0 (for GitHub Actions, cron,
+          Lambda or Databricks jobs). Exits non-zero on an enrol, auth or network failure.
 
 Environment:
   DRE_CLOUD_URL          DRE Cloud's address (required)
@@ -32,13 +35,14 @@ fn main() {
         println!("dre-agent {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if let Err(e) = serve() {
+    let once = std::env::args().any(|a| a == "--once");
+    if let Err(e) = serve(once) {
         eprintln!("dre-agent: {e}");
         std::process::exit(1);
     }
 }
 
-fn serve() -> Result<(), Error> {
+fn serve(once: bool) -> Result<(), Error> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let base = env("DRE_CLOUD_URL").ok_or("DRE_CLOUD_URL is not set (see --help)")?;
     let key_file = env("DRE_AGENT_KEY_FILE")
@@ -66,6 +70,12 @@ fn serve() -> Result<(), Error> {
     };
     let cloud = Cloud::new(&base, &key);
     let executor = Executor::new(env("DRE_BIN").unwrap_or_else(|| "dre".into()));
+    if once {
+        let cloud = cloud.with_wait(Duration::ZERO);
+        let ran = serve_once(&cloud, &executor)?;
+        eprintln!("dre-agent: ran {ran} job(s); no more from {base}");
+        return Ok(());
+    }
     eprintln!(
         "dre-agent {}: waiting for jobs from {base}",
         env!("CARGO_PKG_VERSION")

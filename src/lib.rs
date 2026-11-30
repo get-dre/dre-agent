@@ -18,3 +18,13 @@ pub fn serve_one(cloud: &Cloud, executor: &Executor) -> Result<bool, Error> {
     executor.execute(&job, cloud)?;
     Ok(true)
 }
+
+/// Run every job Cloud has, then stop: `Ok(n)` once Cloud answers 204 (`n` jobs ran). For a
+/// For a scheduler that runs the agent on a timer instead of keeping it alive (`--once`).
+pub fn serve_once(cloud: &Cloud, executor: &Executor) -> Result<usize, Error> {
+    let mut ran = 0;
+    while serve_one(cloud, executor)? {
+        ran += 1;
+    }
+    Ok(ran)
+}

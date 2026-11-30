@@ -151,6 +151,71 @@ struct RawDiagnostic {
     file: Option<String>,
 }
 
+/// The largest schedule document sent to Cloud, serialized.
+pub const MAX_SCHEDULE: usize = 1024 * 1024;
+
+/// What `dre schedule ls --output json` said.
+pub struct Schedule {
+    pub status: ExitStatus,
+    /// `None` when `dre` exited non-zero or printed no JSON.
+    pub document: Option<serde_json::Value>,
+}
+
+impl Schedule {
+    /// Every occurrence's command: its `invocation.argv` without the leading `dre`.
+    pub fn commands(&self) -> Vec<Vec<&str>> {
+        let occurrences = self
+            .document
+            .as_ref()
+            .and_then(|d| d["occurrences"].as_array());
+        occurrences
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["invocation"]["argv"].as_array())
+            .map(|argv| argv.iter().skip(1).filter_map(|a| a.as_str()).collect())
+            .collect()
+    }
+}
+
+/// `dre schedule ls --output json [--split] [--from=..] [--to=..]` in `dir`. Stdout is the
+/// document; stderr goes to the agent's stderr.
+pub fn schedule_ls(
+    bin: &Path,
+    dir: &Path,
+    from: Option<&str>,
+    to: Option<&str>,
+    split: bool,
+) -> Result<Schedule, Error> {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir)
+        .args(["schedule", "ls", "--output", "json"]);
+    if split {
+        cmd.arg("--split");
+    }
+    // `--from=x` keeps a value that starts with `-` from being read as a flag.
+    if let Some(from) = from {
+        cmd.arg(format!("--from={from}"));
+    }
+    if let Some(to) = to {
+        cmd.arg(format!("--to={to}"));
+    }
+    cmd.env_remove("DRE_AGENT_KEY")
+        .env_remove("DRE_AGENT_ENROL_TOKEN")
+        .stderr(std::process::Stdio::inherit());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    let document = out
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&out.stdout).ok())
+        .flatten();
+    Ok(Schedule {
+        status: out.status,
+        document,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,14 +236,10 @@ mod tests {
     }
 }
 
-/// `dre run --select <report> [--no-deliver] --target-path target` in `dir`. Its console
-/// output goes to the agent's stderr.
-pub fn run(bin: &Path, dir: &Path, report: &str, preview: bool) -> Result<Run, Error> {
+/// `dre <args> --target-path target` in `dir`. Its console output goes to the agent's stderr.
+pub fn run(bin: &Path, dir: &Path, args: &[String]) -> Result<Run, Error> {
     let mut cmd = Command::new(bin);
-    cmd.current_dir(dir).args(["run", "--select", report]);
-    if preview {
-        cmd.arg("--no-deliver");
-    }
+    cmd.current_dir(dir).args(args);
     // The agent's own key stays with the agent: a job's YAML can't read it with env_var().
     cmd.env_remove("DRE_AGENT_KEY")
         .env_remove("DRE_AGENT_ENROL_TOKEN");

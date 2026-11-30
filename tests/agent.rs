@@ -253,3 +253,212 @@ fn a_validate_that_prints_no_json_fails_without_its_output() {
     assert!(result["error"].as_str().unwrap().contains("exit status: 2"));
     assert!(!result.to_string().contains("boom"));
 }
+
+fn schedule_job(id: &str, kind: &str, p: &common::Project, yaml: &str) -> serde_json::Value {
+    let mut j = job(id, kind, p, yaml);
+    j.as_object_mut().unwrap().remove("report");
+    j
+}
+
+#[test]
+fn serve_once_drains_the_queue_and_stops_at_204_without_a_long_wait() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(job("o1", "run", &p, "mode: ok\n"));
+    fake.queue(job("o2", "run", &p, "mode: ok\n"));
+    let once = Cloud::new(&fake.url, "key-abc").with_wait(Duration::ZERO);
+
+    assert_eq!(dre_agent::serve_once(&once, &executor()).unwrap(), 2);
+
+    assert_eq!(fake.posts_to("/result").len(), 2);
+    let polls: Vec<_> = fake
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "GET")
+        .collect();
+    assert_eq!(polls.len(), 3, "two jobs, then the 204");
+    assert!(polls.iter().all(|s| s.url == "/agent/jobs?wait=0s"));
+}
+
+fn agent_bin(url: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_dre-agent"));
+    c.env("DRE_CLOUD_URL", url)
+        .env("DRE_BIN", fake_dre())
+        .env("DRE_AGENT_KEY_FILE", "/nonexistent/dre-agent-key")
+        .env_remove("DRE_AGENT_KEY")
+        .env_remove("DRE_AGENT_ENROL_TOKEN")
+        .arg("--once");
+    c
+}
+
+#[test]
+fn once_runs_the_queue_with_the_key_from_the_environment_and_exits_zero() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(job("o3", "run", &p, "mode: ok\n"));
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "env-key")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("env-key"));
+    let result = &fake.posts_to("/agent/jobs/o3/result");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].auth.as_deref(), Some("Bearer env-key"));
+    assert!(fake.seen().iter().any(|s| s.url == "/agent/jobs?wait=0s"));
+}
+
+#[test]
+fn once_exits_non_zero_when_enrolling_or_polling_fails() {
+    let fake = FakeCloud::start();
+    let bad_token = agent_bin(&fake.url)
+        .env("DRE_AGENT_ENROL_TOKEN", "wrong")
+        .output()
+        .unwrap();
+    assert!(!bad_token.status.success());
+    let no_key = agent_bin(&fake.url).output().unwrap();
+    assert!(!no_key.status.success());
+    let unreachable = agent_bin("http://127.0.0.1:1")
+        .env("DRE_AGENT_KEY", "k")
+        .output()
+        .unwrap();
+    assert!(!unreachable.status.success());
+}
+
+#[test]
+fn a_schedule_ls_returns_dres_document_as_is() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let mut j = schedule_job(
+        "s1",
+        "schedule_ls",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    );
+    j["from"] = "2026-11-29T00:00:00Z".into();
+    j["to"] = "2026-12-01T00:00:00Z".into();
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains(
+            "args=schedule ls --output json --from=2026-11-29T00:00:00Z --to=2026-12-01T00:00:00Z\n"
+        ),
+        "{log}"
+    );
+    let result = fake.posts_to("/agent/jobs/s1/result")[0].json();
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(result["schedule"]["dre_schedule_version"], 1);
+    assert_eq!(
+        result["schedule"]["occurrences"][0]["invocation"]["argv"][1],
+        "build"
+    );
+    assert!(result["bindings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_schedule_ls_without_a_window_passes_none_and_fails_on_exit_status_or_size() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    fake.queue(schedule_job(
+        "s2",
+        "schedule_ls",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    ));
+    fake.queue(schedule_job("s3", "schedule_ls", &p, "mode: nodoc\n"));
+    fake.queue(schedule_job("s4", "schedule_ls", &p, "mode: huge\n"));
+    for _ in 0..3 {
+        serve_one(&cloud(&fake), &executor()).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("args=schedule ls --output json\n")
+    );
+    let r3 = fake.posts_to("/agent/jobs/s3/result")[0].json();
+    assert_eq!(r3["outcome"], "failed");
+    assert!(r3.get("schedule").is_none());
+    let r4 = fake.posts_to("/agent/jobs/s4/result")[0].json();
+    assert_eq!(r4["outcome"], "failed");
+    assert!(r4["error"].as_str().unwrap().contains("1 MB"));
+    assert!(r4.get("schedule").is_none());
+}
+
+fn scheduled_job(id: &str, p: &common::Project, yaml: &str, command: &[&str]) -> serde_json::Value {
+    let mut j = schedule_job(id, "scheduled", p, yaml);
+    j["command"] = serde_json::json!(command);
+    j
+}
+
+#[test]
+fn a_scheduled_job_runs_a_listed_command_and_reports_bindings() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let yaml = format!("log: {}\nmode: ok\n", log.display());
+    fake.queue(scheduled_job(
+        "c1",
+        &p,
+        &yaml,
+        &["build", "--schedule", "nightly"],
+    ));
+    fake.queue(scheduled_job(
+        "c2",
+        &p,
+        &yaml,
+        &["build", "--schedule", "nightly", "-s", "ar_aging_emea"],
+    ));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    serve_one(&cloud(&fake), &executor()).unwrap();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("args=schedule ls --output json --from="),
+        "{log}"
+    );
+    assert!(
+        log.contains("args=build --schedule nightly --target-path target\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("args=build --schedule nightly -s ar_aging_emea --target-path target\n"),
+        "{log}"
+    );
+    for id in ["c1", "c2"] {
+        let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(r["outcome"], "succeeded", "{r}");
+        assert_eq!(r["rows"], 42);
+        assert_eq!(r["bindings"][0]["report"], "ar_aging_emea");
+        assert!(r.get("schedule").is_none());
+    }
+}
+
+#[test]
+fn a_scheduled_job_with_a_command_not_in_the_schedules_is_refused() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let yaml = format!("log: {}\nmode: ok\n", log.display());
+    for (id, cmd) in [
+        ("x1", vec!["run", "--select", "everything"]),
+        ("x2", vec!["build", "--schedule", "nightly", "--no-deliver"]),
+        ("x3", vec![]),
+    ] {
+        fake.queue(scheduled_job(id, &p, &yaml, &cmd));
+        serve_one(&cloud(&fake), &executor()).unwrap();
+        let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(r["outcome"], "failed");
+        assert_eq!(r["error"], "command not in this commit's schedules");
+    }
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("args=run"), "{log}");
+    assert!(!log.contains("args=build"), "{log}");
+}

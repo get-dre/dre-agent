@@ -45,7 +45,9 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 - `kind`: `preview` runs `dre run --select <report> --no-deliver`; `run` runs
   `dre run --select <report>` and delivers from inside the network; `validate` runs
   `dre validate --json --live --select <report>` once, with a `--select` per entry of
-  `reports`, and reports its diagnostics (see Validate below).
+  `reports`, and reports its diagnostics (see Validate below); `schedule_ls` runs
+  `dre schedule ls --output json` and returns its document; `scheduled` runs a command from the
+  commit's own schedules (see Schedules below).
 - `commit`: the commit Cloud pinned for the job (the head of the workspace's branch). The agent
   fetches just that commit from `repo_url` with its own git credentials.
 - `files`: written into the checkout before `dre` runs. Paths are relative to the project
@@ -53,6 +55,14 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
   of the checkout fails the job.
 - `report` must not start with `-`. A `validate` job has `reports` (a non-empty list of names,
   none starting with `-`) and no `report`; the agent refuses the job otherwise.
+
+### Polling once: `dre-agent --once`
+
+For GitHub Actions, cron, Lambda or Databricks jobs. The agent sends `GET /agent/jobs?wait=0s`
+(no long wait), runs and reports each job it gets, and polls again until Cloud answers `204`;
+then it exits 0. A poll, enrol or auth error exits non-zero at once (no retry loop). Otherwise
+it is the same code path as the long-lived loop. It signs in with `DRE_AGENT_KEY` or
+`DRE_AGENT_KEY_FILE`; the enrol token is only for the first, key-saving run.
 
 ## Preview outputs: `POST /agent/jobs/{id}/outputs?path=<name>`
 
@@ -110,6 +120,27 @@ Mapped from the `diagnostics` of `dre validate --json` (`dre/validate/v1`): `pat
 `code` and `message` are as `dre` gives them. Its `line` is dropped. `dre`'s diagnostics don't
 name a report, so `report` is always null. Nothing else of `dre`'s output is sent. At most 500
 entries, each message cut to 2000 characters.
+
+## Schedules
+
+`schedule_ls`: `{"id", "kind": "schedule_ls", "repo_url", "commit", "files": [...], "from"?, "to"?}`.
+The agent runs `dre schedule ls --output json` in the checkout, with `--from=<from>` and
+`--to=<to>` only when the job carries them (RFC 3339 strings). The result has the usual fields
+plus `schedule`: the document `dre` printed (`dre_schedule_version`, `window`, `schedules`,
+`occurrences`, `problems`, ...), unchanged, with empty `bindings` and `outputs`. It holds
+schedule names, reports, times and commands, never rows. `outcome` is `succeeded` when `dre`
+exits 0 with a JSON document, else `failed` (`error`: `dre schedule ls <exit status>`). A
+document over 1 MB serialized fails the job and `schedule` is omitted.
+
+`scheduled`: `{"id", "kind": "scheduled", "repo_url", "commit", "files": [...], "command": ["build", "--schedule", "nightly"]}`.
+`command` is the arguments after `dre`, in the form of an occurrence's `invocation.argv`
+without its leading `dre`. Before running, the agent lists this commit's schedules itself
+(`dre schedule ls --output json` over now minus 1 day to now plus 1 day, whole and with
+`--split`) and refuses unless `command` equals one occurrence's `argv[1..]` exactly: `outcome`
+`failed`, `error` `command not in this commit's schedules`, and `dre` never runs it. Otherwise
+it runs `dre <command...> --target-path target` like a `run` job (it delivers) and the result
+has `bindings` and `rows` from the `run_results.json` files. No outputs are streamed.
+The `DRE_RUN_AT` and `DRE_RUN_DATE` of the occurrence are not set; `dre` uses the current time.
 
 The agent retries a failed result post three times, 5 seconds apart, then drops it; Cloud should
 time out a job it handed out and got no result for. `dre` and `git` run without the agent's own

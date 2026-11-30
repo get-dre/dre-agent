@@ -28,6 +28,14 @@ pub struct Job {
     /// What a validate selects: one or more report names.
     #[serde(default)]
     pub reports: Vec<String>,
+    /// A `scheduled` job's arguments to `dre` (after `dre` itself).
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// A `schedule_ls` window (RFC 3339), both optional.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
     /// The self-serve YAML, written into the checkout before `dre` runs.
     #[serde(default)]
     pub files: Vec<File>,
@@ -42,6 +50,10 @@ pub enum Kind {
     Run,
     /// `dre validate --json --live`: check the reports' definitions, report diagnostics.
     Validate,
+    /// `dre schedule ls --output json`: report the schedule document as is.
+    ScheduleLs,
+    /// Run a command Cloud names, but only one this commit's schedules list.
+    Scheduled,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +78,9 @@ pub struct JobResult {
     /// A validate's diagnostics (absent for other kinds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<Vec<dre::Diagnostic>>,
+    /// A `schedule_ls`'s document, as `dre` printed it (absent for other kinds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,9 +137,10 @@ impl Executor {
                 return Err(format!("refused job {}: no reports", job.id).into());
             }
             Kind::Validate => job.reports.iter().collect(),
-            _ => job.report.iter().collect(),
+            Kind::ScheduleLs | Kind::Scheduled => Vec::new(),
+            Kind::Preview | Kind::Run => job.report.iter().collect(),
         };
-        if names.is_empty() && job.kind != Kind::Validate {
+        if names.is_empty() && matches!(job.kind, Kind::Preview | Kind::Run) {
             return Err(format!("refused job {}: no report", job.id).into());
         }
         if let Some(bad) = names.iter().find(|r| r.starts_with('-')) {
@@ -159,8 +175,24 @@ impl Executor {
                 ..JobResult::default()
             });
         }
-        let report = job.report.as_deref().unwrap_or_default();
-        let run = dre::run(&self.dre_bin, dir, report, job.kind == Kind::Preview)?;
+        if job.kind == Kind::ScheduleLs {
+            return self.schedule_ls(job, dir);
+        }
+        let args: Vec<String> = match job.kind {
+            Kind::Scheduled => {
+                self.check_scheduled(job, dir)?;
+                job.command.clone()
+            }
+            _ => {
+                let report = job.report.clone().unwrap_or_default();
+                let mut a: Vec<String> = ["run", "--select", &report].map(Into::into).into();
+                if job.kind == Kind::Preview {
+                    a.push("--no-deliver".into());
+                }
+                a
+            }
+        };
+        let run = dre::run(&self.dre_bin, dir, &args)?;
         let mut result = JobResult {
             outcome: run.outcome(),
             rows: run.bindings.iter().map(|b| b.rows).sum(),
@@ -200,6 +232,47 @@ impl Executor {
             }
         }
         Ok(result)
+    }
+}
+
+impl Executor {
+    fn schedule_ls(&self, job: &Job, dir: &Path) -> Result<JobResult, Error> {
+        let ls = dre::schedule_ls(
+            &self.dre_bin,
+            dir,
+            job.from.as_deref(),
+            job.to.as_deref(),
+            false,
+        )?;
+        let Some(document) = ls.document else {
+            return Err(format!("dre schedule ls {}", ls.status).into());
+        };
+        let size = document.to_string().len();
+        if size > dre::MAX_SCHEDULE {
+            return Err(format!("the schedule document is {size} bytes, over the 1 MB cap").into());
+        }
+        Ok(JobResult {
+            outcome: "succeeded".into(),
+            schedule: Some(document),
+            ..JobResult::default()
+        })
+    }
+
+    /// Refuse a command no occurrence of this commit's schedules (now -1 day to +1 day, whole
+    /// or split into one per report and Set) lists: Cloud can't make the agent run any other
+    /// `dre` arguments.
+    fn check_scheduled(&self, job: &Job, dir: &Path) -> Result<(), Error> {
+        let day = Duration::from_secs(86_400);
+        let now = SystemTime::now();
+        let stamp = |t| humantime::format_rfc3339_seconds(t).to_string();
+        let (from, to) = (stamp(now - day), stamp(now + day));
+        for split in [false, true] {
+            let ls = dre::schedule_ls(&self.dre_bin, dir, Some(&from), Some(&to), split)?;
+            if ls.commands().iter().any(|c| c == &job.command) {
+                return Ok(());
+            }
+        }
+        Err("command not in this commit's schedules".into())
     }
 }
 
