@@ -256,7 +256,7 @@ impl Executor {
                 }
                 // The name Cloud shows: the path under target/run, so names don't collide.
                 let name = path
-                    .strip_prefix(target.join("run").canonicalize()?)
+                    .strip_prefix(target.join("run").canonicalize().unwrap_or_default())
                     .unwrap_or(f);
                 files.push((
                     name.to_string_lossy().to_string(),
