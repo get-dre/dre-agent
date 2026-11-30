@@ -392,28 +392,29 @@ fn a_schedule_ls_without_a_window_passes_none_and_fails_on_exit_status_or_size()
     assert!(r4.get("schedule").is_none());
 }
 
-fn scheduled_job(id: &str, p: &common::Project, yaml: &str, command: &[&str]) -> serde_json::Value {
-    let mut j = schedule_job(id, "scheduled", p, yaml);
+/// A scheduled job carries no files, so the fake `dre`'s YAML is committed in the project.
+fn scheduled_job(id: &str, p: &common::Project, command: &[&str]) -> serde_json::Value {
+    let mut j = schedule_job(id, "scheduled", p, "");
+    j["files"] = serde_json::json!([]);
     j["command"] = serde_json::json!(command);
     j
+}
+
+fn scheduled_project(log: &std::path::Path) -> common::Project {
+    let yaml = format!("log: {}\nmode: ok\n", log.display());
+    common::project_with(&[("reports/self_serve/ar_aging_emea.yml", &yaml)])
 }
 
 #[test]
 fn a_scheduled_job_runs_a_listed_command_and_reports_bindings() {
     let fake = FakeCloud::start();
-    let p = project();
-    let log = p.dir.path().join("dre.log");
-    let yaml = format!("log: {}\nmode: ok\n", log.display());
-    fake.queue(scheduled_job(
-        "c1",
-        &p,
-        &yaml,
-        &["build", "--schedule", "nightly"],
-    ));
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
+    fake.queue(scheduled_job("c1", &p, &["build", "--schedule", "nightly"]));
     fake.queue(scheduled_job(
         "c2",
         &p,
-        &yaml,
         &["build", "--schedule", "nightly", "-s", "ar_aging_emea"],
     ));
     serve_one(&cloud(&fake), &executor()).unwrap();
@@ -442,17 +443,32 @@ fn a_scheduled_job_runs_a_listed_command_and_reports_bindings() {
 }
 
 #[test]
+fn a_scheduled_job_with_files_is_refused() {
+    let fake = FakeCloud::start();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
+    let mut j = scheduled_job("f1", &p, &["build", "--schedule", "nightly"]);
+    j["files"] = serde_json::json!([{"path": "schedules.yml", "content": "x"}]);
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let r = fake.posts_to("/agent/jobs/f1/result")[0].json();
+    assert_eq!(r["outcome"], "failed");
+    assert!(!log.exists(), "dre must not run");
+}
+
+#[test]
 fn a_scheduled_job_with_a_command_not_in_the_schedules_is_refused() {
     let fake = FakeCloud::start();
-    let p = project();
-    let log = p.dir.path().join("dre.log");
-    let yaml = format!("log: {}\nmode: ok\n", log.display());
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
     for (id, cmd) in [
         ("x1", vec!["run", "--select", "everything"]),
         ("x2", vec!["build", "--schedule", "nightly", "--no-deliver"]),
         ("x3", vec![]),
     ] {
-        fake.queue(scheduled_job(id, &p, &yaml, &cmd));
+        fake.queue(scheduled_job(id, &p, &cmd));
         serve_one(&cloud(&fake), &executor()).unwrap();
         let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
         assert_eq!(r["outcome"], "failed");

@@ -132,7 +132,9 @@ schedule names, reports, times and commands, never rows. `outcome` is `succeeded
 exits 0 with a JSON document, else `failed` (`error`: `dre schedule ls <exit status>`). A
 document over 1 MB serialized fails the job and `schedule` is omitted.
 
-`scheduled`: `{"id", "kind": "scheduled", "repo_url", "commit", "files": [...], "command": ["build", "--schedule", "nightly"]}`.
+`scheduled`: `{"id", "kind": "scheduled", "repo_url", "commit", "command": ["build", "--schedule", "nightly"]}`.
+It carries no `files` (a job with any is refused): the command must come from the analysts'
+own commit, and a written file could add a schedule.
 `command` is the arguments after `dre`, in the form of an occurrence's `invocation.argv`
 without its leading `dre`. Before running, the agent lists this commit's schedules itself
 (`dre schedule ls --output json` over now minus 1 day to now plus 1 day, whole and with

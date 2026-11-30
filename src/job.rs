@@ -146,6 +146,10 @@ impl Executor {
         if let Some(bad) = names.iter().find(|r| r.starts_with('-')) {
             return Err(format!("refused job {}: bad report {bad}", job.id).into());
         }
+        // A scheduled command must come from the analysts' own commit: files could add a schedule.
+        if job.kind == Kind::Scheduled && !job.files.is_empty() {
+            return Err(format!("refused job {}: a scheduled job carries no files", job.id).into());
+        }
         let checkout = tempfile::Builder::new().prefix("dre-agent-").tempdir()?;
         let dir = &checkout.path().canonicalize()?;
         fetch(dir, &job.repo_url, &job.commit)?;
