@@ -97,6 +97,10 @@ output, never the agent's environment.
 - `outcome`: `succeeded`, or the first non-succeeded Binding status from `dre`
   (`failed`, `cancelled`, `timed_out`), else `failed` (a checkout error, a refused job, the
   preview cap, `dre` exiting non-zero with no results).
+  The agent itself reports `timed_out` (with `error` like `dre timed out after 3600 s` or
+  `git timed out after 300 s`) when a `dre` invocation or a git fetch or checkout outlives its
+  limit and is killed with its process group (`DRE_AGENT_JOB_TIMEOUT_SECS`,
+  `DRE_AGENT_GIT_TIMEOUT_SECS`); `bindings` and `outputs` are then empty.
 - `rows`: the sum of every result set's row count; `bindings` come from `dre`'s
   `run_results.json` files.
 - `error`: the first Binding's error, else a short agent-side reason.

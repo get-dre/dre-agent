@@ -3,13 +3,17 @@
 //! when the job ends, whatever happened.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cloud::{Cloud, Error};
 use crate::dre::{self, Binding};
+
+/// The default time limits: a git fetch or checkout, and each `dre` invocation.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// The default preview transit cap: 50 MB of outputs per preview.
 pub const PREVIEW_CAP: u64 = 50 * 1024 * 1024;
@@ -92,6 +96,10 @@ pub struct Output {
 pub struct Executor {
     pub dre_bin: PathBuf,
     pub preview_cap: u64,
+    /// The longest each git step may take.
+    pub git_timeout: Duration,
+    /// The longest each `dre` invocation may take.
+    pub job_timeout: Duration,
     /// The pause between tries at posting a result.
     pub retry_after: Duration,
 }
@@ -101,6 +109,8 @@ impl Executor {
         Executor {
             dre_bin: dre_bin.into(),
             preview_cap: PREVIEW_CAP,
+            git_timeout: GIT_TIMEOUT,
+            job_timeout: JOB_TIMEOUT,
             retry_after: Duration::from_secs(5),
         }
     }
@@ -111,7 +121,12 @@ impl Executor {
         let started_at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
         let clock = Instant::now();
         let mut result = self.attempt(job, cloud).unwrap_or_else(|e| JobResult {
-            outcome: "failed".into(),
+            outcome: if e.is::<dre::TimedOut>() {
+                "timed_out"
+            } else {
+                "failed"
+            }
+            .into(),
             error: Some(e.to_string()),
             ..JobResult::default()
         });
@@ -171,7 +186,7 @@ impl Executor {
         }
         let checkout = tempfile::Builder::new().prefix("dre-agent-").tempdir()?;
         let dir = &checkout.path().canonicalize()?;
-        fetch(dir, &job.repo_url, &job.commit)?;
+        fetch(dir, &job.repo_url, &job.commit, self.git_timeout)?;
         // Only this run's results count, not any committed with the project.
         let _ = std::fs::remove_dir_all(dir.join(dre::TARGET));
         for f in &job.files {
@@ -190,7 +205,7 @@ impl Executor {
         }
 
         if job.kind == Kind::Validate {
-            let v = dre::validate(&self.dre_bin, dir, &job.reports)?;
+            let v = dre::validate(&self.dre_bin, dir, &job.reports, self.job_timeout)?;
             return Ok(JobResult {
                 outcome: v.outcome().into(),
                 error: v.error(),
@@ -215,7 +230,7 @@ impl Executor {
                 a
             }
         };
-        let run = dre::run(&self.dre_bin, dir, &args)?;
+        let run = dre::run(&self.dre_bin, dir, &args, self.job_timeout)?;
         let mut result = JobResult {
             outcome: run.outcome(),
             rows: run.bindings.iter().map(|b| b.rows).sum(),
@@ -266,6 +281,7 @@ impl Executor {
             job.from.as_deref(),
             job.to.as_deref(),
             false,
+            self.job_timeout,
         )?;
         let Some(document) = ls.document else {
             return Err(format!("dre schedule ls {}", ls.status).into());
@@ -290,7 +306,14 @@ impl Executor {
         let stamp = |t| humantime::format_rfc3339_seconds(t).to_string();
         let (from, to) = (stamp(now - day), stamp(now + day));
         for split in [false, true] {
-            let ls = dre::schedule_ls(&self.dre_bin, dir, Some(&from), Some(&to), split)?;
+            let ls = dre::schedule_ls(
+                &self.dre_bin,
+                dir,
+                Some(&from),
+                Some(&to),
+                split,
+                self.job_timeout,
+            )?;
             if ls.document.is_none() {
                 return Err(format!("dre schedule ls {}", ls.status).into());
             }
@@ -308,7 +331,7 @@ fn plain(path: &Path) -> bool {
 }
 
 /// Fetch just `commit` into an empty `dir`, with whatever git credentials the agent has.
-fn fetch(dir: &Path, url: &str, commit: &str) -> Result<(), Error> {
+fn fetch(dir: &Path, url: &str, commit: &str, timeout: Duration) -> Result<(), Error> {
     let steps: [&[&str]; 3] = [
         &["init", "--quiet"],
         &["fetch", "--quiet", "--depth", "1", "--", url, commit],
@@ -320,7 +343,8 @@ fn fetch(dir: &Path, url: &str, commit: &str) -> Result<(), Error> {
         for k in dre::AGENT_SECRETS {
             git.env_remove(k);
         }
-        let out = git.output()?;
+        git.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = dre::wait(&mut git, "git", timeout)?;
         if !out.status.success() {
             return Err(format!(
                 "git {} failed: {}",
