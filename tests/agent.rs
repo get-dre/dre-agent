@@ -178,3 +178,391 @@ fn a_dre_that_writes_no_results_fails_with_its_exit_code() {
         "{result}"
     );
 }
+
+fn validate_job(id: &str, p: &common::Project, yaml: &str, reports: &[&str]) -> serde_json::Value {
+    let mut j = job(id, "validate", p, yaml);
+    j.as_object_mut().unwrap().remove("report");
+    j["reports"] = serde_json::json!(reports);
+    j
+}
+
+#[test]
+fn a_validate_checks_each_report_live_and_reports_diagnostics_only() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let yaml = format!("log: {}\nmode: invalid\n", log.display());
+    fake.queue(validate_job("job_v1", &p, &yaml, &["a", "b"]));
+
+    assert!(serve_one(&cloud(&fake), &executor()).unwrap());
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("args=validate --json --live --select a --select b\n"),
+        "{log}"
+    );
+    let result = fake.posts_to("/agent/jobs/job_v1/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["validation"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        result["validation"][0],
+        serde_json::json!({"report": null, "path": "reports/ar.yml", "severity": "error",
+            "code": "unknown-column", "message": "no column amount"})
+    );
+    assert_eq!(result["validation"][1]["severity"], "warning");
+    assert_eq!(result["validation"][1]["path"], serde_json::Value::Null);
+    assert!(result["bindings"].as_array().unwrap().is_empty());
+    assert!(result["outputs"].as_array().unwrap().is_empty());
+    assert!(!result.to_string().contains("secret row"));
+}
+
+#[test]
+fn a_clean_validate_succeeds_with_an_empty_list() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(validate_job("job_v2", &p, "mode: ok\n", &["a"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let result = fake.posts_to("/agent/jobs/job_v2/result")[0].json();
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(result["validation"], serde_json::json!([]));
+}
+
+#[test]
+fn a_validate_with_no_reports_or_a_dash_report_is_refused() {
+    for (id, reports) in [("job_v3", vec![]), ("job_v4", vec!["a", "--live"])] {
+        let fake = FakeCloud::start();
+        let p = project();
+        let log = p.dir.path().join("dre.log");
+        let yaml = format!("log: {}\n", log.display());
+        fake.queue(validate_job(id, &p, &yaml, &reports));
+        serve_one(&cloud(&fake), &executor()).unwrap();
+        assert!(!log.exists(), "dre never ran");
+        let result = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(result["outcome"], "failed");
+    }
+}
+
+#[test]
+fn a_validate_that_prints_no_json_fails_without_its_output() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(validate_job("job_v5", &p, "mode: crash\n", &["a"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let result = fake.posts_to("/agent/jobs/job_v5/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert!(result["error"].as_str().unwrap().contains("exit status: 2"));
+    assert!(!result.to_string().contains("boom"));
+}
+
+fn schedule_job(id: &str, kind: &str, p: &common::Project, yaml: &str) -> serde_json::Value {
+    let mut j = job(id, kind, p, yaml);
+    j.as_object_mut().unwrap().remove("report");
+    j
+}
+
+#[test]
+fn serve_once_drains_the_queue_and_stops_at_204_without_a_long_wait() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(job("o1", "run", &p, "mode: ok\n"));
+    fake.queue(job("o2", "run", &p, "mode: ok\n"));
+    let once = Cloud::new(&fake.url, "key-abc").with_wait(Duration::ZERO);
+
+    assert_eq!(dre_agent::serve_once(&once, &executor()).unwrap(), 2);
+
+    assert_eq!(fake.posts_to("/result").len(), 2);
+    let polls: Vec<_> = fake
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "GET")
+        .collect();
+    assert_eq!(polls.len(), 3, "two jobs, then the 204");
+    assert!(polls.iter().all(|s| s.url == "/agent/jobs?wait=0s"));
+}
+
+fn agent_bin(url: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_dre-agent"));
+    c.env("DRE_CLOUD_URL", url)
+        .env("DRE_BIN", fake_dre())
+        .env("DRE_AGENT_KEY_FILE", "/nonexistent/dre-agent-key")
+        .env_remove("DRE_AGENT_KEY")
+        .env_remove("DRE_AGENT_ENROL_TOKEN")
+        .arg("--once");
+    c
+}
+
+#[test]
+fn once_runs_the_queue_with_the_key_from_the_environment_and_exits_zero() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(job("o3", "run", &p, "mode: ok\n"));
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "env-key")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("env-key"));
+    let result = &fake.posts_to("/agent/jobs/o3/result");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].auth.as_deref(), Some("Bearer env-key"));
+    assert!(fake.seen().iter().any(|s| s.url == "/agent/jobs?wait=0s"));
+}
+
+#[test]
+fn once_exits_non_zero_when_enrolling_or_polling_fails() {
+    let fake = FakeCloud::start();
+    let bad_token = agent_bin(&fake.url)
+        .env("DRE_AGENT_ENROL_TOKEN", "wrong")
+        .output()
+        .unwrap();
+    assert!(!bad_token.status.success());
+    let no_key = agent_bin(&fake.url).output().unwrap();
+    assert!(!no_key.status.success());
+    let unreachable = agent_bin("http://127.0.0.1:1")
+        .env("DRE_AGENT_KEY", "k")
+        .output()
+        .unwrap();
+    assert!(!unreachable.status.success());
+}
+
+#[test]
+fn a_schedule_ls_returns_dres_document_as_is() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let mut j = schedule_job(
+        "s1",
+        "schedule_ls",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    );
+    j["from"] = "2026-11-29T00:00:00Z".into();
+    j["to"] = "2026-12-01T00:00:00Z".into();
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains(
+            "args=schedule ls --output json --from=2026-11-29T00:00:00Z --to=2026-12-01T00:00:00Z\n"
+        ),
+        "{log}"
+    );
+    let result = fake.posts_to("/agent/jobs/s1/result")[0].json();
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(result["schedule"]["dre_schedule_version"], 1);
+    assert_eq!(
+        result["schedule"]["occurrences"][0]["invocation"]["argv"][1],
+        "build"
+    );
+    assert!(result["bindings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_schedule_ls_without_a_window_passes_none_and_fails_on_exit_status_or_size() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    fake.queue(schedule_job(
+        "s2",
+        "schedule_ls",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    ));
+    fake.queue(schedule_job("s3", "schedule_ls", &p, "mode: nodoc\n"));
+    fake.queue(schedule_job("s4", "schedule_ls", &p, "mode: huge\n"));
+    for _ in 0..3 {
+        serve_one(&cloud(&fake), &executor()).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("args=schedule ls --output json\n")
+    );
+    let r3 = fake.posts_to("/agent/jobs/s3/result")[0].json();
+    assert_eq!(r3["outcome"], "failed");
+    assert!(r3.get("schedule").is_none());
+    let r4 = fake.posts_to("/agent/jobs/s4/result")[0].json();
+    assert_eq!(r4["outcome"], "failed");
+    assert!(r4["error"].as_str().unwrap().contains("1 MB"));
+    assert!(r4.get("schedule").is_none());
+}
+
+/// A scheduled job carries no files, so the fake `dre`'s YAML is committed in the project.
+fn scheduled_job(id: &str, p: &common::Project, command: &[&str]) -> serde_json::Value {
+    let mut j = schedule_job(id, "scheduled", p, "");
+    j["files"] = serde_json::json!([]);
+    j["command"] = serde_json::json!(command);
+    j
+}
+
+fn scheduled_project(log: &std::path::Path) -> common::Project {
+    let yaml = format!("log: {}\nmode: ok\n", log.display());
+    common::project_with(&[("reports/self_serve/ar_aging_emea.yml", &yaml)])
+}
+
+#[test]
+fn a_scheduled_job_runs_a_listed_command_and_reports_bindings() {
+    let fake = FakeCloud::start();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
+    fake.queue(scheduled_job("c1", &p, &["build", "--schedule", "nightly"]));
+    fake.queue(scheduled_job(
+        "c2",
+        &p,
+        &["build", "--schedule", "nightly", "-s", "ar_aging_emea"],
+    ));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    serve_one(&cloud(&fake), &executor()).unwrap();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("args=schedule ls --output json --from="),
+        "{log}"
+    );
+    assert!(
+        log.contains("args=build --schedule nightly --target-path target\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("args=build --schedule nightly -s ar_aging_emea --target-path target\n"),
+        "{log}"
+    );
+    for id in ["c1", "c2"] {
+        let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(r["outcome"], "succeeded", "{r}");
+        assert_eq!(r["rows"], 42);
+        assert_eq!(r["bindings"][0]["report"], "ar_aging_emea");
+        assert!(r.get("schedule").is_none());
+    }
+}
+
+#[test]
+fn a_scheduled_job_with_files_is_refused() {
+    let fake = FakeCloud::start();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
+    let mut j = scheduled_job("f1", &p, &["build", "--schedule", "nightly"]);
+    j["files"] = serde_json::json!([{"path": "schedules.yml", "content": "x"}]);
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let r = fake.posts_to("/agent/jobs/f1/result")[0].json();
+    assert_eq!(r["outcome"], "failed");
+    assert!(!log.exists(), "dre must not run");
+}
+
+#[test]
+fn a_scheduled_job_with_a_command_not_in_the_schedules_is_refused() {
+    let fake = FakeCloud::start();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("dre.log");
+    let p = scheduled_project(&log);
+    for (id, cmd) in [
+        ("x1", vec!["run", "--select", "everything"]),
+        ("x2", vec!["build", "--schedule", "nightly", "--no-deliver"]),
+        ("x3", vec![]),
+    ] {
+        fake.queue(scheduled_job(id, &p, &cmd));
+        serve_one(&cloud(&fake), &executor()).unwrap();
+        let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(r["outcome"], "failed");
+        assert_eq!(r["error"], "command not in this commit's schedules");
+    }
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("args=run"), "{log}");
+    assert!(!log.contains("args=build"), "{log}");
+}
+
+#[test]
+fn a_validate_that_also_names_a_report_is_refused() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let mut j = validate_job("job_v6", &p, &format!("log: {}\n", log.display()), &["a"]);
+    j["report"] = "a".into();
+    fake.queue(j);
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    assert!(!log.exists(), "dre never ran");
+    let result = fake.posts_to("/agent/jobs/job_v6/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+}
+
+#[test]
+fn a_job_the_agent_cannot_read_still_gets_a_failed_result() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let mut j = job("bad1", "teleport", &p, "mode: ok\n");
+    j["reports"] = "not a list".into();
+    fake.queue(j);
+    fake.queue(job("good1", "run", &p, "mode: ok\n"));
+    let once = Cloud::new(&fake.url, "key-abc").with_wait(Duration::ZERO);
+
+    assert_eq!(dre_agent::serve_once(&once, &executor()).unwrap(), 2);
+
+    let bad = fake.posts_to("/agent/jobs/bad1/result")[0].json();
+    assert_eq!(bad["outcome"], "failed");
+    assert!(bad["error"].as_str().unwrap().contains("refused job bad1"));
+    assert_eq!(
+        fake.posts_to("/agent/jobs/good1/result")[0].json()["outcome"],
+        "succeeded"
+    );
+}
+
+#[test]
+fn a_scheduled_job_says_why_when_dre_cannot_list_the_schedules() {
+    let fake = FakeCloud::start();
+    let p = common::project_with(&[("reports/self_serve/ar_aging_emea.yml", "mode: nodoc\n")]);
+    fake.queue(scheduled_job("n1", &p, &["build", "--schedule", "nightly"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let r = fake.posts_to("/agent/jobs/n1/result")[0].json();
+    assert_eq!(r["outcome"], "failed");
+    assert!(
+        r["error"].as_str().unwrap().contains("dre schedule ls"),
+        "{r}"
+    );
+}
+
+#[test]
+fn dre_runs_without_the_agents_key_file_or_git_credentials_in_its_environment() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    fake.queue(job(
+        "e1",
+        "run",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    ));
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "env-key")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "git-secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("env=|\n"), "{log}");
+}
+
+#[test]
+fn an_unknown_argument_exits_non_zero_without_polling() {
+    let fake = FakeCloud::start();
+    let out = agent_bin(&fake.url)
+        .env("DRE_AGENT_KEY", "k")
+        .arg("--onse")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(fake.seen().is_empty());
+}

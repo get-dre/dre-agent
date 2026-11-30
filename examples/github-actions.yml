@@ -1,0 +1,45 @@
+# Runs DRE Cloud's queued jobs from GitHub Actions: no server to keep up.
+#
+# Setup:
+#   1. Enrol an agent once, anywhere (a laptop is fine), to get its key:
+#        DRE_CLOUD_URL=... DRE_AGENT_ENROL_TOKEN=<one-time token> dre-agent --once
+#      The key lands in ~/.dre-agent/key (or DRE_AGENT_KEY_FILE). Store it as the repository
+#      secret DRE_AGENT_KEY. (An enrol token works once, so a CI runner can't enrol itself.)
+#   2. Add the secrets below: DRE_CLOUD_URL and your warehouse and delivery credentials. The
+#      workflow passes them to the agent's environment, where `dre` reads them (env_var() in
+#      your profiles). They never go to Cloud.
+#   3. Let DRE Cloud's GitHub App send `workflow_dispatch` events: grant it "Actions: write" on
+#      this repository. Cloud dispatches this workflow at most once a minute, when a job is
+#      queued and no long-lived agent polled in the last minute.
+#   4. Keep the `schedule` trigger as a timer poll if you don't grant the App that permission
+#      (or as a safety net): the run finds the queue empty and exits.
+name: dre-agent
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+# One agent at a time; a dispatch during a run waits for it.
+concurrency: dre-agent
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Run the queued jobs
+        env:
+          DRE_CLOUD_URL: ${{ secrets.DRE_CLOUD_URL }}
+          DRE_AGENT_KEY: ${{ secrets.DRE_AGENT_KEY }}
+          # Warehouse and delivery credentials, read by dre from its environment:
+          WAREHOUSE_TOKEN: ${{ secrets.WAREHOUSE_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          # How the agent reads your project repo (git over HTTPS with a token):
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0: "Authorization: Basic ${{ secrets.PROJECT_REPO_BASIC_AUTH }}"
+        run: |
+          docker run --rm \
+            -e DRE_CLOUD_URL -e DRE_AGENT_KEY -e WAREHOUSE_TOKEN -e SLACK_BOT_TOKEN \
+            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
+            getdre/dre-agent:latest --once

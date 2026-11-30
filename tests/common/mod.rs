@@ -117,6 +117,11 @@ pub struct Project {
 }
 
 pub fn project() -> Project {
+    project_with(&[])
+}
+
+/// `project()` with these extra files committed too.
+pub fn project_with(files: &[(&str, &str)]) -> Project {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -133,6 +138,11 @@ pub fn project() -> Project {
     };
     git(&["init", "-q"]);
     std::fs::write(dir.path().join("dre_project.yml"), "name: demo\n").unwrap();
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
     git(&["add", "."]);
     git(&[
         "-c",

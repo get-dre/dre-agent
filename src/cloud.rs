@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::job::{Job, JobResult};
+use crate::job::JobResult;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -57,7 +57,8 @@ impl Cloud {
     }
 
     /// `GET /agent/jobs?wait=30s`: the next job, or `None` when Cloud had none in the wait.
-    pub fn next_job(&self) -> Result<Option<Job>, Error> {
+    /// The job is raw JSON: one the agent can't read still gets a result (`Executor::refuse`).
+    pub fn next_job(&self) -> Result<Option<serde_json::Value>, Error> {
         let url = format!("{}/agent/jobs?wait={}s", self.base, self.wait.as_secs());
         let mut resp = self
             .http
@@ -67,7 +68,7 @@ impl Cloud {
         if resp.status().as_u16() == 204 {
             return Ok(None);
         }
-        Ok(Some(resp.body_mut().read_json::<Job>()?))
+        Ok(Some(resp.body_mut().read_json()?))
     }
 
     /// `POST /agent/jobs/{id}/outputs?path=<name>`: one preview output, as a chunked body.

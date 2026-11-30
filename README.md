@@ -4,7 +4,7 @@ Runs DRE Cloud jobs inside your network. The agent asks DRE Cloud for work over 
 checks out your DRE project at the commit the job names, adds the job's self-serve report YAML,
 and runs the [`dre`](https://github.com/get-dre/dre) CLI. Runs deliver straight from your network
 (Slack, email, S3, ...). Previews render without delivering and stream their outputs to your
-browser through Cloud (50 MB cap), and the checkout is deleted after every job.
+browser through Cloud (50 MB cap), validations check report definitions against your warehouse and return diagnostics only, schedule listings return `dre schedule ls`'s document, scheduled runs execute only a command your commit's schedules list, and the checkout is deleted after every job.
 
 Cloud gets metadata only: start time, outcome, row counts, duration, errors. Warehouse and
 delivery credentials stay in the agent's environment (or your secret manager, via `env_var()`
@@ -32,6 +32,25 @@ lists every setting.
 The image bundles a pinned `dre`, `0.14.0-alpha.1` by default:
 `docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.1 .`
 Self-serve reports built on `extends:` need `dre` 0.14.0 or later; until 0.14.0 is out the image uses the pre-release `0.14.0-alpha.1`.
+
+## Run it from a scheduler: `--once`
+
+`dre-agent --once` polls Cloud without waiting (`GET /agent/jobs?wait=0s`), runs every job it
+gets, and exits 0 when Cloud answers 204. It exits non-zero when enrolling, signing in or
+reaching Cloud fails. Use it where a long-lived process doesn't fit: GitHub Actions, cron,
+Lambda, a Databricks job. A timer poll is just your own scheduler running `--once`.
+
+`--once` signs in with an existing key: set `DRE_AGENT_KEY` (from your CI's secret store) or
+point `DRE_AGENT_KEY_FILE` at a kept file. A one-time enrol token is burned on use, so enrol
+once where the key can be kept (`DRE_AGENT_ENROL_TOKEN=... dre-agent --once`, key saved to
+`~/.dre-agent/key`) and store that key as the secret. The key never appears in the agent's
+logs or in the environment of `dre` and `git`.
+
+[examples/github-actions.yml](examples/github-actions.yml) is a ready workflow: `workflow_dispatch`
+plus a `schedule` timer, running the `getdre/dre-agent` image with `--once`, the key and the
+warehouse and delivery credentials from repository secrets. DRE Cloud's GitHub App needs
+*Actions: write* on that repository to send the `workflow_dispatch`; Cloud dispatches at most
+once a minute, when a job is queued and no long-lived agent polled in the last minute.
 
 ## Develop
 
