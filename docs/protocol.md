@@ -44,7 +44,7 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 
 - `kind`: `preview` runs `dre run --select <report> --no-deliver`; `run` runs
   `dre run --select <report>` and delivers from inside the network; `validate` runs
-  `dre validate --json --live --select <report>` once, with a `--select` per entry of
+  `dre validate --json --live --log-format json --select <report>` once, with a `--select` per entry of
   `reports`, and reports its diagnostics (see Validate below); `schedule_ls` runs
   `dre schedule ls --output json` and returns its document; `scheduled` runs a command from the
   commit's own schedules (see Schedules below).
@@ -122,9 +122,20 @@ A `validate` job's result has the usual fields plus `validation`, with empty `bi
 Mapped from the `diagnostics` of `dre validate --json` (`dre/validate/v1`): `path` is its
 `file` (project-relative, `/`-separated; null when none), `severity` is `error` or `warning`,
 `code` and `message` are as `dre` gives them (any other `severity` is sent as `error`). Its
-`line` is dropped. `dre`'s diagnostics don't
-name a report, so `report` is always null. Nothing else of `dre`'s output is sent. At most 500
-entries, each `message`, `code` and `path` cut to 2000 characters.
+`line` is dropped. `dre`'s diagnostics don't name a report, so their `report` is null.
+
+The document holds the static checks only. The live check's results follow it on stdout as
+`dre/events/v1` events, one per line: each `binding_end` whose `status` is `failed`,
+`cancelled` or `timed_out` adds an `error` entry with `report` set to its report, `path` null,
+`code` its `error_code` and `message` its `error` (prefixed `set <name>: ` for a Set's binding):
+
+```json
+{"report": "ar_aging_emea", "path": null, "severity": "error", "code": "query-failed",
+ "message": "set north: query `sales` doesn't return `category`"}
+```
+
+Nothing else of `dre`'s output is sent. At most 500 entries, each `message`, `code` and `path`
+cut to 2000 characters.
 
 ## Schedules
 

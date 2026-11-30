@@ -1,7 +1,8 @@
 #!/bin/sh
 # A stand-in for `dre run` in the tests. The self-serve YAML in the checkout steers it:
 #   log: <file>   append the working directory and arguments to <file>
-#   mode: ok | big | fail | crash | invalid (for `dre validate`: ok has one warning)
+#   mode: ok | big | fail | crash | invalid | live_fail (for `dre validate`: ok has one warning;
+#         live_fail passes the static checks and fails a query live)
 #         | huge | nodoc (for `dre schedule ls`)
 #         | sleep (hang for 30 s, in a child process, for every command)
 set -e
@@ -50,6 +51,16 @@ JSON
 fi
 
 if [ "$cmd" = validate ]; then
+  if [ "$mode" = live_fail ]; then
+    # As dre 0.14 prints it: events (here a plugin install), the static document, then the
+    # live check's events, one per line.
+    echo '{"event":"plugin_installed","package":"duckdb","schema_version":"dre/events/v1"}'
+    echo '{"schema_version": "dre/validate/v1", "ok": true, "errors": 0, "warnings": 0, "diagnostics": [], "compiled": []}'
+    echo '{"event":"binding_end","report":"a","set":"north","status":"failed","error":"query `sales` doesn'"'"'t return `category`","error_code":"query-failed","schema_version":"dre/events/v1"}'
+    echo '{"event":"binding_end","report":"b","set":null,"status":"checked","error":null,"schema_version":"dre/events/v1"}'
+    echo '{"event":"finished","command":"validate --live","succeeded":1,"failed":1,"schema_version":"dre/events/v1"}'
+    exit 1
+  fi
   if [ "$mode" = invalid ]; then
     cat <<JSON
 {"schema_version": "dre/validate/v1", "ok": false, "errors": 1, "warnings": 1,
@@ -74,7 +85,8 @@ case "$mode" in
   *) printf 'preview bytes' > "$run/ar_aging_emea.xlsx" ;;
 esac
 outputs='[]'
-[ -f "$run/ar_aging_emea.xlsx" ] && outputs="[{\"path\": \"$run/ar_aging_emea.xlsx\", \"size\": $(wc -c < "$run/ar_aging_emea.xlsx" | tr -d ' ')}]"
+# Relative to the target path, as dre 0.14 writes it.
+[ -f "$run/ar_aging_emea.xlsx" ] && outputs="[{\"path\": \"${run#"$target"/}/ar_aging_emea.xlsx\", \"size\": $(wc -c < "$run/ar_aging_emea.xlsx" | tr -d ' ')}]"
 cat > "$run/run_results.json" <<JSON
 {"schema_version": "dre/run-results/v2", "run_id": "r1", "report": "ar_aging_emea", "set": null,
  "status": "$status", "error": $error, "error_code": null, "started_at": "2026-11-29T01:00:00Z",
