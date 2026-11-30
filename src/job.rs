@@ -241,14 +241,23 @@ impl Executor {
         if job.kind == Kind::Preview {
             let mut files = Vec::new();
             for f in &run.files {
-                let path = dir.join(f).canonicalize()?;
+                // dre 0.14 writes the path relative to the target path; its docs say relative
+                // to the project root. Take either.
+                let target = dir.join(dre::TARGET);
+                let base = if dir.join(f).exists() {
+                    dir
+                } else {
+                    target.as_path()
+                };
+                let path = base.join(f).canonicalize()?;
                 if !plain(f) || !path.starts_with(dir) {
                     let e = format!("refused output {}: outside the checkout", f.display());
                     return Err(e.into());
                 }
                 // The name Cloud shows: the path under target/run, so names don't collide.
-                let run_dir = Path::new(dre::TARGET).join("run");
-                let name = f.strip_prefix(&run_dir).unwrap_or(f);
+                let name = path
+                    .strip_prefix(target.join("run").canonicalize()?)
+                    .unwrap_or(f);
                 files.push((
                     name.to_string_lossy().to_string(),
                     path.metadata()?.len(),

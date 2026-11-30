@@ -58,7 +58,8 @@ impl Run {
 /// One diagnostic, as Cloud shows it. Only definition-level fields: no rows, no console output.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Diagnostic {
-    /// `dre`'s diagnostics don't name a report, so this stays null.
+    /// The report a live check failed for; null for `dre`'s static diagnostics, which don't
+    /// name one.
     pub report: Option<String>,
     pub path: Option<String>,
     pub severity: String,
@@ -188,8 +189,8 @@ impl Validation {
     }
 }
 
-/// `dre validate --json --live --select <report>...` in `dir`. Stdout is the JSON document;
-/// stderr goes to the agent's stderr.
+/// `dre validate --json --live --log-format json --select <report>...` in `dir`. Stdout is the
+/// JSON document, then the live check's events, one per line; stderr goes to the agent's stderr.
 pub fn validate(
     bin: &Path,
     dir: &Path,
@@ -197,7 +198,8 @@ pub fn validate(
     timeout: Duration,
 ) -> Result<Validation, Error> {
     let mut cmd = command(bin, dir);
-    cmd.args(["validate", "--json", "--live"]);
+    // The document holds the static checks only; the live check's results are its events.
+    cmd.args(["validate", "--json", "--live", "--log-format", "json"]);
     for r in reports {
         cmd.args(["--select", r]);
     }
@@ -207,14 +209,40 @@ pub fn validate(
 }
 
 /// Map `dre/validate/v1`'s `errors` and `diagnostics` (`severity`, `code`, `message`, `file`;
-/// `line` is dropped) to Cloud's list, capped.
+/// `line` is dropped) and each failed binding of the live check (a `binding_end` event, with
+/// its report) to Cloud's list, capped.
 fn read_validation(status: ExitStatus, stdout: &[u8]) -> Validation {
-    let doc = serde_json::from_slice::<ValidateDoc>(stdout).ok();
-    let errors = doc.as_ref().map_or(0, |d| d.errors);
+    // Events (a plugin install, say) can come before the document as well as after it.
+    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(stdout)
+        .into_iter()
+        .map_while(Result::ok)
+        .collect();
+    let doc = values
+        .iter()
+        .find(|v| v.get("event").is_none())
+        .and_then(|v| serde_json::from_value::<ValidateDoc>(v.clone()).ok());
+    let live: Vec<Diagnostic> = values
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<BindingEnd>(v).ok())
+        .filter(|e| {
+            e.event == "binding_end"
+                && matches!(e.status.as_str(), "failed" | "cancelled" | "timed_out")
+        })
+        .map(|e| Diagnostic {
+            message: cut(match &e.set {
+                Some(set) => format!("set {set}: {}", e.error.unwrap_or(e.status)),
+                None => e.error.unwrap_or(e.status),
+            }),
+            report: Some(cut(e.report)),
+            path: None,
+            severity: "error".into(),
+            code: e.error_code.map(cut),
+        })
+        .collect();
+    let errors = doc.as_ref().map_or(0, |d| d.errors) + live.len() as u64;
     let document = doc.map(|d| {
         d.diagnostics
             .into_iter()
-            .take(MAX_DIAGNOSTICS)
             .map(|d| Diagnostic {
                 report: None,
                 path: d.file.map(cut),
@@ -227,6 +255,8 @@ fn read_validation(status: ExitStatus, stdout: &[u8]) -> Validation {
                 code: d.code.map(cut),
                 message: cut(d.message),
             })
+            .chain(live)
+            .take(MAX_DIAGNOSTICS)
             .collect()
     });
     Validation {
@@ -240,6 +270,22 @@ fn read_validation(status: ExitStatus, stdout: &[u8]) -> Validation {
 struct ValidateDoc {
     errors: u64,
     diagnostics: Vec<RawDiagnostic>,
+}
+
+/// A `dre/events/v1` event; only `binding_end` is read.
+#[derive(Deserialize)]
+struct BindingEnd {
+    event: String,
+    #[serde(default)]
+    report: String,
+    #[serde(default)]
+    set: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -198,7 +198,7 @@ fn a_validate_checks_each_report_live_and_reports_diagnostics_only() {
 
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(
-        log.contains("args=validate --json --live --select a --select b\n"),
+        log.contains("args=validate --json --live --log-format json --select a --select b\n"),
         "{log}"
     );
     let result = fake.posts_to("/agent/jobs/job_v1/result")[0].json();
@@ -214,6 +214,21 @@ fn a_validate_checks_each_report_live_and_reports_diagnostics_only() {
     assert!(result["bindings"].as_array().unwrap().is_empty());
     assert!(result["outputs"].as_array().unwrap().is_empty());
     assert!(!result.to_string().contains("secret row"));
+}
+
+#[test]
+fn a_live_failure_is_reported_against_its_report() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(validate_job("job_v7", &p, "mode: live_fail\n", &["a", "b"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let result = fake.posts_to("/agent/jobs/job_v7/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(
+        result["validation"],
+        serde_json::json!([{"report": "a", "path": null, "severity": "error", "code": "query-failed",
+            "message": "set north: query `sales` doesn't return `category`"}])
+    );
 }
 
 #[test]
