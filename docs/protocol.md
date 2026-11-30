@@ -43,13 +43,16 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 ```
 
 - `kind`: `preview` runs `dre run --select <report> --no-deliver`; `run` runs
-  `dre run --select <report>` and delivers from inside the network.
+  `dre run --select <report>` and delivers from inside the network; `validate` runs
+  `dre validate --json --live --select <report>` once, with a `--select` per entry of
+  `reports`, and reports its diagnostics (see Validate below).
 - `commit`: the commit Cloud pinned for the job (the head of the workspace's branch). The agent
   fetches just that commit from `repo_url` with its own git credentials.
 - `files`: written into the checkout before `dre` runs. Paths are relative to the project
   root; an absolute path, `..`, anything under `.git/` or a path through a symlink leading out
   of the checkout fails the job.
-- `report` must not start with `-`.
+- `report` must not start with `-`. A `validate` job has `reports` (a non-empty list of names,
+  none starting with `-`) and no `report`; the agent refuses the job otherwise.
 
 ## Preview outputs: `POST /agent/jobs/{id}/outputs?path=<name>`
 
@@ -88,6 +91,25 @@ output, never the agent's environment.
   `run_results.json` files.
 - `error`: the first Binding's error, else a short agent-side reason.
 - `outputs`: what the preview streamed (`name` as in the upload's `path`); empty for a run.
+
+## Validate
+
+A `validate` job's result has the usual fields plus `validation`, with empty `bindings` and
+`outputs`. `outcome` is `succeeded` when `dre` exits 0 and reports no errors, else `failed`
+(`error` says how many errors, or the exit status when `dre` printed no readable document).
+
+```json
+"validation": [
+  {"report": null, "path": "reports/ar.yml", "severity": "error",
+   "code": "unknown-column", "message": "no column amount"}
+]
+```
+
+Mapped from the `diagnostics` of `dre validate --json` (`dre/validate/v1`): `path` is its
+`file` (project-relative, `/`-separated; null when none), `severity` is `error` or `warning`,
+`code` and `message` are as `dre` gives them. Its `line` is dropped. `dre`'s diagnostics don't
+name a report, so `report` is always null. Nothing else of `dre`'s output is sent. At most 500
+entries, each message cut to 2000 characters.
 
 The agent retries a failed result post three times, 5 seconds apart, then drops it; Cloud should
 time out a job it handed out and got no result for. `dre` and `git` run without the agent's own

@@ -14,7 +14,7 @@ pub fn serve_one(cloud: &Cloud, executor: &Executor) -> Result<bool, Error> {
     let Some(job) = cloud.next_job()? else {
         return Ok(false);
     };
-    eprintln!("dre-agent: job {} ({:?} {})", job.id, job.kind, job.report);
+    eprintln!("dre-agent: job {} ({:?})", job.id, job.kind);
     executor.execute(&job, cloud)?;
     Ok(true)
 }

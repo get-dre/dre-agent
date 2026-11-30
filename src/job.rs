@@ -22,8 +22,12 @@ pub struct Job {
     pub repo_url: String,
     /// The commit Cloud pinned for this job (the head of the workspace's branch).
     pub commit: String,
-    /// What `dre run --select` gets: the report's name.
-    pub report: String,
+    /// What `dre run --select` gets: the report's name. Absent for a validate.
+    #[serde(default)]
+    pub report: Option<String>,
+    /// What a validate selects: one or more report names.
+    #[serde(default)]
+    pub reports: Vec<String>,
     /// The self-serve YAML, written into the checkout before `dre` runs.
     #[serde(default)]
     pub files: Vec<File>,
@@ -36,6 +40,8 @@ pub enum Kind {
     Preview,
     /// `dre run`: deliver from inside the network, report metadata only.
     Run,
+    /// `dre validate --json --live`: check the reports' definitions, report diagnostics.
+    Validate,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +63,9 @@ pub struct JobResult {
     pub bindings: Vec<Binding>,
     /// The preview outputs streamed to Cloud (none for a run).
     pub outputs: Vec<Output>,
+    /// A validate's diagnostics (absent for other kinds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation: Option<Vec<dre::Diagnostic>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,8 +117,18 @@ impl Executor {
     }
 
     fn attempt(&self, job: &Job, cloud: &Cloud) -> Result<JobResult, Error> {
-        if job.report.starts_with('-') {
-            return Err(format!("refused job {}: bad report {}", job.id, job.report).into());
+        let names: Vec<&String> = match job.kind {
+            Kind::Validate if job.reports.is_empty() => {
+                return Err(format!("refused job {}: no reports", job.id).into());
+            }
+            Kind::Validate => job.reports.iter().collect(),
+            _ => job.report.iter().collect(),
+        };
+        if names.is_empty() && job.kind != Kind::Validate {
+            return Err(format!("refused job {}: no report", job.id).into());
+        }
+        if let Some(bad) = names.iter().find(|r| r.starts_with('-')) {
+            return Err(format!("refused job {}: bad report {bad}", job.id).into());
         }
         let checkout = tempfile::Builder::new().prefix("dre-agent-").tempdir()?;
         let dir = &checkout.path().canonicalize()?;
@@ -131,7 +150,17 @@ impl Executor {
             std::fs::write(dir.join(rel), &f.content)?;
         }
 
-        let run = dre::run(&self.dre_bin, dir, &job.report, job.kind == Kind::Preview)?;
+        if job.kind == Kind::Validate {
+            let v = dre::validate(&self.dre_bin, dir, &job.reports)?;
+            return Ok(JobResult {
+                outcome: v.outcome().into(),
+                error: v.error(),
+                validation: Some(v.document.unwrap_or_default()),
+                ..JobResult::default()
+            });
+        }
+        let report = job.report.as_deref().unwrap_or_default();
+        let run = dre::run(&self.dre_bin, dir, report, job.kind == Kind::Preview)?;
         let mut result = JobResult {
             outcome: run.outcome(),
             rows: run.bindings.iter().map(|b| b.rows).sum(),

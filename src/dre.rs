@@ -53,6 +53,124 @@ impl Run {
     }
 }
 
+/// One diagnostic, as Cloud shows it. Only definition-level fields: no rows, no console output.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Diagnostic {
+    /// `dre`'s diagnostics don't name a report, so this stays null.
+    pub report: Option<String>,
+    pub path: Option<String>,
+    pub severity: String,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+pub const MAX_DIAGNOSTICS: usize = 500;
+pub const MAX_MESSAGE: usize = 2000;
+
+/// What `dre validate --json` said.
+pub struct Validation {
+    pub status: ExitStatus,
+    /// `None` when `dre` printed no readable `dre/validate/v1` document.
+    pub document: Option<Vec<Diagnostic>>,
+    pub errors: u64,
+}
+
+impl Validation {
+    pub fn outcome(&self) -> &'static str {
+        if self.status.success() && self.document.is_some() && self.errors == 0 {
+            "succeeded"
+        } else {
+            "failed"
+        }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        if self.document.is_none() {
+            return Some(format!("dre validate {}", self.status));
+        }
+        (self.outcome() != "succeeded").then(|| match self.errors {
+            0 => format!("dre validate {}", self.status),
+            n => format!("validation found {n} error(s)"),
+        })
+    }
+}
+
+/// `dre validate --json --live --select <report>...` in `dir`. Stdout is the JSON document;
+/// stderr goes to the agent's stderr.
+pub fn validate(bin: &Path, dir: &Path, reports: &[String]) -> Result<Validation, Error> {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir).args(["validate", "--json", "--live"]);
+    for r in reports {
+        cmd.args(["--select", r]);
+    }
+    cmd.env_remove("DRE_AGENT_KEY")
+        .env_remove("DRE_AGENT_ENROL_TOKEN")
+        .stderr(std::process::Stdio::inherit());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    Ok(read_validation(out.status, &out.stdout))
+}
+
+/// Map `dre/validate/v1`'s `errors` and `diagnostics` (`severity`, `code`, `message`, `file`;
+/// `line` is dropped) to Cloud's list, capped.
+fn read_validation(status: ExitStatus, stdout: &[u8]) -> Validation {
+    let doc = serde_json::from_slice::<ValidateDoc>(stdout).ok();
+    let errors = doc.as_ref().map_or(0, |d| d.errors);
+    let document = doc.map(|d| {
+        d.diagnostics
+            .into_iter()
+            .take(MAX_DIAGNOSTICS)
+            .map(|d| Diagnostic {
+                report: None,
+                path: d.file,
+                severity: d.severity,
+                code: d.code,
+                message: d.message.chars().take(MAX_MESSAGE).collect(),
+            })
+            .collect()
+    });
+    Validation {
+        status,
+        document,
+        errors,
+    }
+}
+
+#[derive(Deserialize)]
+struct ValidateDoc {
+    errors: u64,
+    diagnostics: Vec<RawDiagnostic>,
+}
+
+#[derive(Deserialize)]
+struct RawDiagnostic {
+    severity: String,
+    code: Option<String>,
+    message: String,
+    file: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_are_capped_and_messages_truncated() {
+        let one = format!(
+            r#"{{"severity":"warning","code":"c","message":"{}","file":null,"line":3}}"#,
+            "é".repeat(MAX_MESSAGE + 5)
+        );
+        let many = vec![one; MAX_DIAGNOSTICS + 1].join(",");
+        let doc = format!(r#"{{"errors":0,"diagnostics":[{many}]}}"#);
+        let status = Command::new("true").status().unwrap();
+        let v = read_validation(status, doc.as_bytes());
+        let list = v.document.unwrap();
+        assert_eq!(list.len(), MAX_DIAGNOSTICS);
+        assert_eq!(list[0].message.chars().count(), MAX_MESSAGE);
+    }
+}
+
 /// `dre run --select <report> [--no-deliver] --target-path target` in `dir`. Its console
 /// output goes to the agent's stderr.
 pub fn run(bin: &Path, dir: &Path, report: &str, preview: bool) -> Result<Run, Error> {

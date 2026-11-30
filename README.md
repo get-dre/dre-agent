@@ -4,7 +4,7 @@ Runs DRE Cloud jobs inside your network. The agent asks DRE Cloud for work over 
 checks out your DRE project at the commit the job names, adds the job's self-serve report YAML,
 and runs the [`dre`](https://github.com/get-dre/dre) CLI. Runs deliver straight from your network
 (Slack, email, S3, ...). Previews render without delivering and stream their outputs to your
-browser through Cloud (50 MB cap), and the checkout is deleted after every job.
+browser through Cloud (50 MB cap), validations check report definitions against your warehouse and return diagnostics only, and the checkout is deleted after every job.
 
 Cloud gets metadata only: start time, outcome, row counts, duration, errors. Warehouse and
 delivery credentials stay in the agent's environment (or your secret manager, via `env_var()`

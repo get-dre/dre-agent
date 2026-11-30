@@ -178,3 +178,78 @@ fn a_dre_that_writes_no_results_fails_with_its_exit_code() {
         "{result}"
     );
 }
+
+fn validate_job(id: &str, p: &common::Project, yaml: &str, reports: &[&str]) -> serde_json::Value {
+    let mut j = job(id, "validate", p, yaml);
+    j.as_object_mut().unwrap().remove("report");
+    j["reports"] = serde_json::json!(reports);
+    j
+}
+
+#[test]
+fn a_validate_checks_each_report_live_and_reports_diagnostics_only() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let yaml = format!("log: {}\nmode: invalid\n", log.display());
+    fake.queue(validate_job("job_v1", &p, &yaml, &["a", "b"]));
+
+    assert!(serve_one(&cloud(&fake), &executor()).unwrap());
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("args=validate --json --live --select a --select b\n"),
+        "{log}"
+    );
+    let result = fake.posts_to("/agent/jobs/job_v1/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["validation"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        result["validation"][0],
+        serde_json::json!({"report": null, "path": "reports/ar.yml", "severity": "error",
+            "code": "unknown-column", "message": "no column amount"})
+    );
+    assert_eq!(result["validation"][1]["severity"], "warning");
+    assert_eq!(result["validation"][1]["path"], serde_json::Value::Null);
+    assert!(result["bindings"].as_array().unwrap().is_empty());
+    assert!(result["outputs"].as_array().unwrap().is_empty());
+    assert!(!result.to_string().contains("secret row"));
+}
+
+#[test]
+fn a_clean_validate_succeeds_with_an_empty_list() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(validate_job("job_v2", &p, "mode: ok\n", &["a"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let result = fake.posts_to("/agent/jobs/job_v2/result")[0].json();
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(result["validation"], serde_json::json!([]));
+}
+
+#[test]
+fn a_validate_with_no_reports_or_a_dash_report_is_refused() {
+    for (id, reports) in [("job_v3", vec![]), ("job_v4", vec!["a", "--live"])] {
+        let fake = FakeCloud::start();
+        let p = project();
+        let log = p.dir.path().join("dre.log");
+        let yaml = format!("log: {}\n", log.display());
+        fake.queue(validate_job(id, &p, &yaml, &reports));
+        serve_one(&cloud(&fake), &executor()).unwrap();
+        assert!(!log.exists(), "dre never ran");
+        let result = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(result["outcome"], "failed");
+    }
+}
+
+#[test]
+fn a_validate_that_prints_no_json_fails_without_its_output() {
+    let fake = FakeCloud::start();
+    let p = project();
+    fake.queue(validate_job("job_v5", &p, "mode: crash\n", &["a"]));
+    serve_one(&cloud(&fake), &executor()).unwrap();
+    let result = fake.posts_to("/agent/jobs/job_v5/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert!(result["error"].as_str().unwrap().contains("exit status: 2"));
+    assert!(!result.to_string().contains("boom"));
+}

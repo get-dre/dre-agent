@@ -1,13 +1,14 @@
 #!/bin/sh
 # A stand-in for `dre run` in the tests. The self-serve YAML in the checkout steers it:
 #   log: <file>   append the working directory and arguments to <file>
-#   mode: ok | big | fail | crash
+#   mode: ok | big | fail | crash | invalid (for `dre validate`: ok has one warning)
 set -e
 yaml=$(cat reports/self_serve/*.yml)
 log=$(printf '%s\n' "$yaml" | sed -n 's/^log: //p')
 mode=$(printf '%s\n' "$yaml" | sed -n 's/^mode: //p')
 [ -n "$log" ] && printf 'cwd=%s\nargs=%s\n' "$PWD" "$*" >> "$log"
 
+cmd=$1
 target=target
 while [ $# -gt 0 ]; do
   [ "$1" = "--target-path" ] && target=$2
@@ -17,6 +18,21 @@ done
 if [ "$mode" = crash ]; then
   echo "boom: password=$DRE_TEST_SECRET" >&2
   exit 2
+fi
+
+if [ "$cmd" = validate ]; then
+  if [ "$mode" = invalid ]; then
+    cat <<JSON
+{"schema_version": "dre/validate/v1", "ok": false, "errors": 1, "warnings": 1,
+ "diagnostics": [
+  {"severity": "error", "code": "unknown-column", "message": "no column amount", "file": "reports/ar.yml", "line": 7},
+  {"severity": "warning", "code": "unused-set", "message": "set eu is unused", "file": null, "line": null}],
+ "compiled": [{"rows": [["secret row"]]}], "project": null}
+JSON
+    exit 1
+  fi
+  echo '{"schema_version": "dre/validate/v1", "ok": true, "errors": 0, "warnings": 0, "diagnostics": [], "compiled": []}'
+  exit 0
 fi
 
 run="$target/run/ar_aging_emea/default/runs/r1"
