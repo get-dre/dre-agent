@@ -33,6 +33,16 @@ The image bundles a pinned `dre`, `0.14.0-alpha.2` by default:
 `docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.2 .`
 Self-serve reports built on `extends:` need `dre` 0.14.0 or later; until 0.14.0 is out the image uses the pre-release `0.14.0-alpha.2`.
 
+## Past outputs
+
+Set `DRE_AGENT_TARGET_PATH` to a folder the agent keeps (a volume, in a container) and each run
+copies its run folder there, in dre's own layout (`<path>/run/<report>/<set>/runs/<run id>/`).
+Cloud then shows a past run's files by asking the agent to read them from that folder; they
+never leave your network except to the person viewing them, and Cloud stores none of it. Prune
+it as you like: files a `local` destination wrote to an absolute path are then read from there,
+and anything else shows as "no longer available", where a person may re-produce it (run again on
+today's data, delivered nowhere). Without it, runs keep nothing.
+
 ## Time limits
 
 A hung warehouse or git server can't block the agent forever. When a child outlives its limit,
