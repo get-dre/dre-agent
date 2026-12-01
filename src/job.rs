@@ -369,7 +369,7 @@ impl Executor {
                     return Err(format!("refused file {file}: not in this run's folders").into());
                 }
                 Ok(path) => path,
-                Err(_) => match delivered(keep, &job.runs)
+                Err(_) => match still_delivered(keep, &job.runs)
                     .into_iter()
                     .find(|d| &d.name == file)
                 {
@@ -403,7 +403,7 @@ impl Executor {
             }
         }
         let pruned: Vec<&String> = job.runs.iter().filter(|r| !root.join(r).is_dir()).collect();
-        let from_destination: Vec<Output> = delivered(keep, &job.runs)
+        let from_destination: Vec<Output> = still_delivered(keep, &job.runs)
             .into_iter()
             .filter(|d| pruned.iter().any(|r| d.name.starts_with(&format!("{r}/"))))
             .map(|d| Output {
@@ -508,7 +508,7 @@ fn delivered_index(keep: &Path, run: &str) -> PathBuf {
 }
 
 /// The files of `runs` still at the local path they were delivered to, unchanged in size.
-fn delivered(keep: &Path, runs: &[String]) -> Vec<dre::Delivered> {
+fn still_delivered(keep: &Path, runs: &[String]) -> Vec<dre::Delivered> {
     let read = |run: &String| -> Vec<dre::Delivered> {
         std::fs::read(delivered_index(keep, run))
             .ok()
