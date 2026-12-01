@@ -24,7 +24,7 @@ pub struct Binding {
     pub error: Option<String>,
     pub error_code: Option<String>,
     /// Its run folder under the target path's `run/` (`<report>/<set>/runs/<run id>`).
-    pub run: String,
+    pub run: Option<String>,
 }
 
 pub struct Run {
@@ -381,9 +381,7 @@ pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result
     for path in found {
         let r: RunResults = serde_json::from_slice(&std::fs::read(&path)?)?;
         let folder = path.parent().and_then(|p| p.strip_prefix(&runs).ok());
-        let folder = folder
-            .map(|f| f.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        let folder = folder.map(|f| f.to_string_lossy().replace('\\', "/"));
         run.bindings.push(Binding {
             report: r.report,
             set: r.set,

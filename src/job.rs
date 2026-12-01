@@ -247,12 +247,12 @@ impl Executor {
         };
         let run = dre::run(&self.dre_bin, dir, &args, self.job_timeout)?;
         if let (Some(keep), Kind::Run | Kind::Scheduled) = (&self.target_path, job.kind) {
-            for b in run.bindings.iter().filter(|b| !b.run.is_empty()) {
-                keep_run(
-                    &dir.join(dre::TARGET).join("run"),
-                    &keep.join("run"),
-                    &b.run,
-                )?;
+            for run in run.bindings.iter().filter_map(|b| b.run.as_deref()) {
+                // The run is delivered already: keeping its folder failing mustn't fail it.
+                if let Err(e) = keep_run(&dir.join(dre::TARGET).join("run"), &keep.join("run"), run)
+                {
+                    eprintln!("dre-agent: keeping run folder {run}: {e}");
+                }
             }
         }
         let mut result = JobResult {
