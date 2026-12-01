@@ -39,7 +39,9 @@ Set `DRE_AGENT_TARGET_PATH` to a folder the agent keeps (a volume, in a containe
 copies its run folder there, in dre's own layout (`<path>/run/<report>/<set>/runs/<run id>/`).
 Cloud then shows a past run's files by asking the agent to read them from that folder; they
 never leave your network except to the person viewing them, and Cloud stores none of it. Prune
-it as you like: a missing folder shows as "no longer available". Without it, runs keep nothing.
+it as you like: files a `local` destination wrote to an absolute path are then read from there,
+and anything else shows as "no longer available", where a person may re-produce it (run again on
+today's data, delivered nowhere). Without it, runs keep nothing.
 
 ## Time limits
 

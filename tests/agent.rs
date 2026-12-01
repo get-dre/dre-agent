@@ -763,3 +763,124 @@ fn run_outputs_says_gone_and_refuses_paths_outside_the_run() {
         "{r}"
     );
 }
+
+#[test]
+fn a_pruned_runs_files_are_read_back_from_a_local_destination_until_that_goes_too() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let keep = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let delivered = out.path().join("ar.xlsx");
+    let mut ex = executor();
+    ex.target_path = Some(keep.path().to_path_buf());
+    fake.queue(job(
+        "job_d",
+        "run",
+        &p,
+        &format!("mode: ok\ndeliver: {}\n", delivered.display()),
+    ));
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    let result = fake.posts_to("/agent/jobs/job_d/result")[0].json();
+    assert!(
+        !result.to_string().contains(&*out.path().to_string_lossy()),
+        "where files went stays with the agent: {result}"
+    );
+
+    // keep_runs prunes the run folder; the delivered file is still there.
+    let folder = "ar_aging_emea/default/runs/r1";
+    let name = "ar_aging_emea/default/runs/r1/ar_aging_emea.xlsx";
+    std::fs::remove_dir_all(keep.path().join("run").join(folder)).unwrap();
+    fake.queue(fetch_job("fetch_l", &[folder], None));
+    fake.queue(fetch_job("fetch_f", &[folder], Some(name)));
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    let listed = fake.posts_to("/agent/jobs/fetch_l/result")[0].json();
+    assert_eq!(listed["outcome"], "succeeded", "{listed}");
+    assert_eq!(
+        listed["outputs"],
+        serde_json::json!([{"name": name, "size": 13}])
+    );
+    let up = &fake.posts_to("/agent/jobs/fetch_f/outputs")[0];
+    assert_eq!(up.body, b"preview bytes");
+    assert_eq!(
+        fake.posts_to("/agent/jobs/fetch_f/result")[0].json()["outcome"],
+        "succeeded"
+    );
+
+    // A file changed since delivery isn't that run's output any more.
+    std::fs::write(&delivered, "someone else's").unwrap();
+    fake.queue(fetch_job("fetch_c", &[folder], Some(name)));
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    let changed = fake.posts_to("/agent/jobs/fetch_c/result")[0].json();
+    assert_eq!(changed["outcome"], "gone", "{changed}");
+
+    // Neither the run folder nor the destination has it: gone.
+    std::fs::remove_file(&delivered).unwrap();
+    fake.queue(fetch_job("fetch_g2", &[folder], None));
+    fake.queue(fetch_job("fetch_g3", &[folder], Some(name)));
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    for id in ["fetch_g2", "fetch_g3"] {
+        let r = fake.posts_to(&format!("/agent/jobs/{id}/result"))[0].json();
+        assert_eq!(r["outcome"], "gone", "{id}: {r}");
+    }
+    assert_eq!(fake.posts_to("/outputs").len(), 1);
+}
+
+#[test]
+fn a_reproduce_runs_without_delivering_and_streams_only_the_asked_file() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let keep = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let delivered = out.path().join("ar.xlsx");
+    let log = p.dir.path().join("dre.log");
+    let mut ex = executor();
+    ex.target_path = Some(keep.path().to_path_buf());
+    let mut j = job(
+        "job_r",
+        "reproduce",
+        &p,
+        &format!(
+            "log: {}\nmode: ok\ndeliver: {}\n",
+            log.display(),
+            delivered.display()
+        ),
+    );
+    j["set"] = "emea".into();
+    j["file"] = "ar_aging_emea.xlsx".into();
+    fake.queue(j);
+    let mut other = job("job_n", "reproduce", &p, "mode: ok\n");
+    other["file"] = "gone.csv".into();
+    fake.queue(other);
+
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains(
+            "args=run --select ar_aging_emea --set emea --no-deliver --target-path target"
+        ),
+        "{log}"
+    );
+    assert!(!delivered.exists(), "a re-produce delivers nothing");
+    assert!(
+        !keep.path().join("run").exists(),
+        "a re-produce keeps no run folder"
+    );
+    let up = fake.posts_to("/agent/jobs/job_r/outputs");
+    assert_eq!(up.len(), 1);
+    assert_eq!(up[0].body, b"preview bytes");
+    let result = fake.posts_to("/agent/jobs/job_r/result")[0].json();
+    assert_eq!(result["outcome"], "succeeded");
+    assert_eq!(
+        result["outputs"][0]["name"],
+        "ar_aging_emea/default/runs/r1/ar_aging_emea.xlsx"
+    );
+
+    // The report no longer makes that file: said so, nothing sent.
+    assert!(serve_one(&cloud(&fake), &ex).unwrap());
+    assert!(fake.posts_to("/agent/jobs/job_n/outputs").is_empty());
+    let r = fake.posts_to("/agent/jobs/job_n/result")[0].json();
+    assert_eq!(r["outcome"], "failed");
+    assert!(r["error"].as_str().unwrap().contains("gone.csv"), "{r}");
+}

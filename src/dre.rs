@@ -25,6 +25,20 @@ pub struct Binding {
     pub error_code: Option<String>,
     /// Its run folder under the target path's `run/` (`<report>/<set>/runs/<run id>`).
     pub run: Option<String>,
+    /// Its files that went to a local path, so they can be read back once the run folder is
+    /// pruned. Never sent to Cloud.
+    #[serde(skip)]
+    pub delivered: Vec<Delivered>,
+}
+
+/// One output file that a local destination wrote to disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Delivered {
+    /// Its name as Cloud knows it: `<run folder>/<file>`.
+    pub name: String,
+    pub size: u64,
+    /// The absolute path it was delivered to.
+    pub location: PathBuf,
 }
 
 pub struct Run {
@@ -382,6 +396,10 @@ pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result
         let r: RunResults = serde_json::from_slice(&std::fs::read(&path)?)?;
         let folder = path.parent().and_then(|p| p.strip_prefix(&runs).ok());
         let folder = folder.map(|f| f.to_string_lossy().replace('\\', "/"));
+        let delivered = folder
+            .as_deref()
+            .map(|f| local_deliveries(f, &r.outputs))
+            .unwrap_or_default();
         run.bindings.push(Binding {
             report: r.report,
             set: r.set,
@@ -392,6 +410,7 @@ pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result
             error: r.error,
             error_code: r.error_code,
             run: folder,
+            delivered,
         });
         run.files.extend(r.outputs.into_iter().map(|o| o.path));
     }
@@ -436,6 +455,29 @@ struct ResultSet {
 #[derive(Deserialize)]
 struct RunOutput {
     path: PathBuf,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    delivered_to: Option<String>,
+}
+
+/// The outputs of run folder `folder` delivered to an absolute local path (the `local`
+/// destination). Other destinations (a bucket, a chat) can't be read back with what the agent
+/// has, so they aren't listed.
+fn local_deliveries(folder: &str, outputs: &[RunOutput]) -> Vec<Delivered> {
+    outputs
+        .iter()
+        .filter_map(|o| {
+            let location = PathBuf::from(o.delivered_to.as_deref()?);
+            let path = o.path.to_string_lossy().replace('\\', "/");
+            let (_, rest) = path.split_once(&format!("{folder}/"))?;
+            location.is_absolute().then(|| Delivered {
+                name: format!("{folder}/{rest}"),
+                size: o.size,
+                location,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

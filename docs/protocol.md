@@ -120,8 +120,22 @@ copies each of its run folders there and writes the Binding folder's `current`, 
 - With `file` (a path under `run/` inside one of `runs`): the agent streams it through
   `POST /agent/jobs/{id}/outputs?path=<file>`, then posts the result. Cloud relays it to the
   browser and keeps nothing; a file over the 50 MB transit cap fails.
-- `outcome` is `gone` when no folder or the file is there any more, `failed` for a path outside
-  the run's folders or an agent without `DRE_AGENT_TARGET_PATH`.
+- Destination fallback: a kept run also notes, in `<target>/delivered/<run folder>.json`, its
+  files that a `local` destination wrote to an absolute path. Once the run folder is pruned, the
+  agent lists and streams those files from where they were delivered, while each is still there
+  at the size it was delivered. Other destinations (buckets, volumes, chat, mail) have no
+  read-back in dre's plugin protocol, so their files are `gone` with the folder.
+- `outcome` is `gone` when neither the folder nor the destination has a file any more, `failed`
+  for a path outside the run's folders or an agent without `DRE_AGENT_TARGET_PATH`.
+
+## Re-produce: `reproduce`
+
+`{"id", "kind": "reproduce", "repo_url", "commit", "report", "set"?, "file"?, "files": [...]}`.
+Someone asked to see a past run's file that is gone everywhere. The agent runs
+`dre run --select <report> [--set <set>] --no-deliver` on today's data, as a preview does, and
+streams `file` (a path inside the new run folder, e.g. `sales.xlsx`), or every file without it,
+through `POST /agent/jobs/{id}/outputs`. Nothing is delivered or kept. `failed` when the run
+makes no such file any more.
 
 ## Validate
 

@@ -5,10 +5,13 @@
 #         live_fail passes the static checks and fails a query live)
 #         | huge | nodoc (for `dre schedule ls`)
 #         | sleep (hang for 30 s, in a child process, for every command)
+#   deliver: <absolute path>   a run without --no-deliver copies its output there (a local
+#         destination) and records it as delivered_to
 set -e
 yaml=$(cat reports/self_serve/*.yml)
 log=$(printf '%s\n' "$yaml" | sed -n 's/^log: //p')
 mode=$(printf '%s\n' "$yaml" | sed -n 's/^mode: //p')
+deliver=$(printf '%s\n' "$yaml" | sed -n 's/^deliver: //p')
 [ -n "$log" ] && printf 'cwd=%s\nargs=%s\nenv=%s|%s\n' "$PWD" "$*" \
   "${DRE_AGENT_KEY_FILE:-}" "${GIT_CONFIG_VALUE_0:-}" >> "$log"
 
@@ -85,8 +88,14 @@ case "$mode" in
   *) printf 'preview bytes' > "$run/ar_aging_emea.xlsx" ;;
 esac
 outputs='[]'
+delivered=null
+case "$all" in *" --no-deliver "*) deliver= ;; esac
+if [ -n "$deliver" ] && [ -f "$run/ar_aging_emea.xlsx" ]; then
+  cp "$run/ar_aging_emea.xlsx" "$deliver"
+  delivered="\"$deliver\""
+fi
 # Relative to the target path, as dre 0.14 writes it.
-[ -f "$run/ar_aging_emea.xlsx" ] && outputs="[{\"path\": \"${run#"$target"/}/ar_aging_emea.xlsx\", \"size\": $(wc -c < "$run/ar_aging_emea.xlsx" | tr -d ' ')}]"
+[ -f "$run/ar_aging_emea.xlsx" ] && outputs="[{\"path\": \"${run#"$target"/}/ar_aging_emea.xlsx\", \"size\": $(wc -c < "$run/ar_aging_emea.xlsx" | tr -d ' '), \"delivered_to\": $delivered}]"
 cat > "$run/run_results.json" <<JSON
 {"schema_version": "dre/run-results/v2", "run_id": "r1", "report": "ar_aging_emea", "set": null,
  "status": "$status", "error": $error, "error_code": null, "started_at": "2026-11-29T01:00:00Z",
