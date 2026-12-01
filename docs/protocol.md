@@ -102,9 +102,26 @@ output, never the agent's environment.
   limit and is killed with its process group (`DRE_AGENT_JOB_TIMEOUT_SECS`,
   `DRE_AGENT_GIT_TIMEOUT_SECS`); `bindings` and `outputs` are then empty.
 - `rows`: the sum of every result set's row count; `bindings` come from `dre`'s
-  `run_results.json` files.
+  `run_results.json` files. Each Binding's `run` is its run folder under `target/run/`
+  (`<report>/<set>/runs/<run id>`).
 - `error`: the first Binding's error, else a short agent-side reason.
 - `outputs`: what the preview streamed (`name` as in the upload's `path`); empty for a run.
+
+## Past outputs: `run_outputs`
+
+`{"id": "fetch_...", "kind": "run_outputs", "repo_url", "commit", "runs": ["<report>/<set>/runs/<run id>", ...], "file"?: "<path>"}`.
+Cloud asks for a past run's files while someone looks at it; the job lives in Cloud's memory
+only. The agent reads the run folders it keeps under `DRE_AGENT_TARGET_PATH` (dre's target path
+layout: `<target>/run/<report>/<set>/runs/<run id>/`). With that set, a `run` or `scheduled` job
+copies each of its run folders there and writes the Binding folder's `current`, as `dre` does.
+
+- Without `file`: the result lists every file of the folders, `run_results.json`, `dre.log`
+  and `held.json` left out, as `outputs` (`name` is the path under `run/`). No checkout.
+- With `file` (a path under `run/` inside one of `runs`): the agent streams it through
+  `POST /agent/jobs/{id}/outputs?path=<file>`, then posts the result. Cloud relays it to the
+  browser and keeps nothing; a file over the 50 MB transit cap fails.
+- `outcome` is `gone` when no folder or the file is there any more, `failed` for a path outside
+  the run's folders or an agent without `DRE_AGENT_TARGET_PATH`.
 
 ## Validate
 

@@ -43,6 +43,12 @@ pub struct Job {
     /// The self-serve YAML, written into the checkout before `dre` runs.
     #[serde(default)]
     pub files: Vec<File>,
+    /// A `run_outputs` job's run folders, each under the target path's `run/`.
+    #[serde(default)]
+    pub runs: Vec<String>,
+    /// A `run_outputs` job's one file to stream; without it the folders' files are listed.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,6 +64,8 @@ pub enum Kind {
     ScheduleLs,
     /// Run a command Cloud names, but only one this commit's schedules list.
     Scheduled,
+    /// List a past run's files from the kept run folders, or stream one of them.
+    RunOutputs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +110,9 @@ pub struct Executor {
     pub job_timeout: Duration,
     /// The pause between tries at posting a result.
     pub retry_after: Duration,
+    /// Where run folders are kept (dre's target path: `<it>/run/<report>/<set>/runs/<id>`), so
+    /// Cloud can show past outputs. `None`: runs keep nothing and `run_outputs` jobs fail.
+    pub target_path: Option<PathBuf>,
 }
 
 impl Executor {
@@ -112,6 +123,7 @@ impl Executor {
             git_timeout: GIT_TIMEOUT,
             job_timeout: JOB_TIMEOUT,
             retry_after: Duration::from_secs(5),
+            target_path: None,
         }
     }
 
@@ -162,6 +174,9 @@ impl Executor {
     }
 
     fn attempt(&self, job: &Job, cloud: &Cloud) -> Result<JobResult, Error> {
+        if job.kind == Kind::RunOutputs {
+            return self.run_outputs(job, cloud);
+        }
         let names: Vec<&String> = match job.kind {
             Kind::Validate if job.reports.is_empty() || job.report.is_some() => {
                 let e = format!(
@@ -171,7 +186,7 @@ impl Executor {
                 return Err(e.into());
             }
             Kind::Validate => job.reports.iter().collect(),
-            Kind::ScheduleLs | Kind::Scheduled => Vec::new(),
+            Kind::ScheduleLs | Kind::Scheduled | Kind::RunOutputs => Vec::new(),
             Kind::Preview | Kind::Run => job.report.iter().collect(),
         };
         if names.is_empty() && matches!(job.kind, Kind::Preview | Kind::Run) {
@@ -231,6 +246,15 @@ impl Executor {
             }
         };
         let run = dre::run(&self.dre_bin, dir, &args, self.job_timeout)?;
+        if let (Some(keep), Kind::Run | Kind::Scheduled) = (&self.target_path, job.kind) {
+            for b in run.bindings.iter().filter(|b| !b.run.is_empty()) {
+                keep_run(
+                    &dir.join(dre::TARGET).join("run"),
+                    &keep.join("run"),
+                    &b.run,
+                )?;
+            }
+        }
         let mut result = JobResult {
             outcome: run.outcome(),
             rows: run.bindings.iter().map(|b| b.rows).sum(),
@@ -283,6 +307,85 @@ impl Executor {
 }
 
 impl Executor {
+    /// List the files of `job.runs` (under the target path's `run/`), or stream `job.file`.
+    /// `gone` when a folder or the file isn't there any more.
+    fn run_outputs(&self, job: &Job, cloud: &Cloud) -> Result<JobResult, Error> {
+        let keep = self.target_path.as_ref().ok_or(
+            "this agent keeps no run folders: set DRE_AGENT_TARGET_PATH to the target path its runs use",
+        )?;
+        let root = keep.join("run");
+        let gone = |why: &str| JobResult {
+            outcome: "gone".into(),
+            error: Some(why.into()),
+            ..JobResult::default()
+        };
+        if let Some(bad) = job.runs.iter().find(|r| !plain(Path::new(r))) {
+            return Err(format!("refused run folder {bad}").into());
+        }
+        let Ok(root) = root.canonicalize() else {
+            return Ok(gone("no run folders are kept here"));
+        };
+        let mut result = JobResult {
+            outcome: "succeeded".into(),
+            ..JobResult::default()
+        };
+        if let Some(file) = &job.file {
+            let rel = Path::new(file);
+            let ours = job
+                .runs
+                .iter()
+                .any(|r| rel.starts_with(r) && rel != Path::new(r));
+            if !plain(rel) || !ours {
+                return Err(format!("refused file {file}: not in this run's folders").into());
+            }
+            let Ok(path) = root.join(rel).canonicalize() else {
+                return Ok(gone("this file is no longer in its run folder"));
+            };
+            if !path.starts_with(&root) || !path.is_file() {
+                return Err(format!("refused file {file}: not in this run's folders").into());
+            }
+            let size = path.metadata()?.len();
+            if size > self.preview_cap {
+                let cap = self.preview_cap;
+                return Err(
+                    format!("{file} is {size} bytes, over the {cap} byte transit cap").into(),
+                );
+            }
+            cloud.upload_output(&job.id, file, std::fs::File::open(&path)?)?;
+            result.outputs.push(Output {
+                name: file.clone(),
+                size,
+            });
+            return Ok(result);
+        }
+        let mut found = Vec::new();
+        for r in &job.runs {
+            let dir = root.join(r);
+            if dir.is_dir() {
+                list_files(&dir, &mut found)?;
+            }
+        }
+        if found.is_empty() {
+            return Ok(gone("this run's folder is no longer kept"));
+        }
+        found.sort();
+        for path in found {
+            // Not outputs: dre's own record of the run.
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("run_results.json" | "dre.log" | "held.json")
+            ) {
+                continue;
+            }
+            let name = path.strip_prefix(&root).unwrap_or(&path);
+            result.outputs.push(Output {
+                name: name.to_string_lossy().replace('\\', "/"),
+                size: path.metadata()?.len(),
+            });
+        }
+        Ok(result)
+    }
+
     fn schedule_ls(&self, job: &Job, dir: &Path) -> Result<JobResult, Error> {
         let ls = dre::schedule_ls(
             &self.dre_bin,
@@ -332,6 +435,47 @@ impl Executor {
         }
         Err("command not in this commit's schedules".into())
     }
+}
+
+/// Every regular file under `dir`, through no symlink.
+fn list_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), Error> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            list_files(&e.path(), found)?;
+        } else if t.is_file() {
+            found.push(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Copy run folder `run` from the checkout's `from` to the kept `to`, and name it `current` in
+/// its Binding's folder, as dre does.
+fn keep_run(from: &Path, to: &Path, run: &str) -> Result<(), Error> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let t = e.file_type()?;
+            if t.is_dir() {
+                copy(&e.path(), &to.join(e.file_name()))?;
+            } else if t.is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+    let rel = Path::new(run);
+    if !plain(rel) {
+        return Err(format!("refused run folder {run}").into());
+    }
+    copy(&from.join(rel), &to.join(rel))?;
+    if let (Some(binding), Some(id)) = (rel.parent().and_then(Path::parent), rel.file_name()) {
+        std::fs::write(to.join(binding).join("current"), id.as_encoded_bytes())?;
+    }
+    Ok(())
 }
 
 /// Relative, with no `..`, `.` or root.

@@ -20,6 +20,8 @@ Environment:
   DRE_BIN                the dre binary (default: dre on PATH)
   DRE_AGENT_GIT_TIMEOUT_SECS  longest a git fetch or checkout may take (default: 300)
   DRE_AGENT_JOB_TIMEOUT_SECS  longest each dre invocation may take (default: 3600)
+  DRE_AGENT_TARGET_PATH  keep each run's folder here (dre's target path layout), so Cloud can
+                         show past outputs; without it runs keep nothing
 Warehouse and delivery credentials are read by dre from this environment and never leave it.";
 
 fn main() {
@@ -77,6 +79,7 @@ fn serve(once: bool) -> Result<(), Error> {
     };
     let cloud = Cloud::new(&base, &key);
     let mut executor = Executor::new(env("DRE_BIN").unwrap_or_else(|| "dre".into()));
+    executor.target_path = env("DRE_AGENT_TARGET_PATH").map(PathBuf::from);
     for (key, limit) in [
         ("DRE_AGENT_GIT_TIMEOUT_SECS", &mut executor.git_timeout),
         ("DRE_AGENT_JOB_TIMEOUT_SECS", &mut executor.job_timeout),

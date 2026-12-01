@@ -23,6 +23,8 @@ pub struct Binding {
     pub rows: u64,
     pub error: Option<String>,
     pub error_code: Option<String>,
+    /// Its run folder under the target path's `run/` (`<report>/<set>/runs/<run id>`).
+    pub run: String,
 }
 
 pub struct Run {
@@ -375,8 +377,13 @@ pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result
         bindings: Vec::new(),
         files: Vec::new(),
     };
+    let runs = dir.join(TARGET).join("run");
     for path in found {
         let r: RunResults = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let folder = path.parent().and_then(|p| p.strip_prefix(&runs).ok());
+        let folder = folder
+            .map(|f| f.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         run.bindings.push(Binding {
             report: r.report,
             set: r.set,
@@ -386,6 +393,7 @@ pub fn run(bin: &Path, dir: &Path, args: &[String], timeout: Duration) -> Result
             rows: r.result_sets.iter().map(|s| s.rows).sum(),
             error: r.error,
             error_code: r.error_code,
+            run: folder,
         });
         run.files.extend(r.outputs.into_iter().map(|o| o.path));
     }
