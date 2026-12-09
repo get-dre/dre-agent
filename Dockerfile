@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # dre-agent plus a pinned dre. Build for both platforms:
-#   docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.2 .
-ARG DRE_VERSION=0.14.0-alpha.2
+#   docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.3 .
+ARG DRE_VERSION=0.14.0-alpha.3
 
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
