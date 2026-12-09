@@ -29,9 +29,9 @@ reuse it (or set `DRE_AGENT_KEY`). The agent fetches your project with plain `gi
 read access to the repo the usual way (a deploy key, a credential helper). `dre-agent --help`
 lists every setting.
 
-The image bundles a pinned `dre`, `0.14.0-alpha.2` by default:
-`docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.2 .`
-Self-serve reports built on `extends:` need `dre` 0.14.0 or later; until 0.14.0 is out the image uses the pre-release `0.14.0-alpha.2`.
+The image bundles a pinned `dre`, `0.14.0-alpha.3` by default:
+`docker buildx build --platform linux/amd64,linux/arm64 --build-arg DRE_VERSION=0.14.0-alpha.3 .`
+Self-serve reports built on `extends:` need `dre` 0.14.0 or later; until 0.14.0 is out the image uses the pre-release `0.14.0-alpha.3`.
 
 ## Past outputs
 
