@@ -53,6 +53,9 @@ pub struct Job {
     /// A `reproduce` job's Set, as the original run had it.
     #[serde(default)]
     pub set: Option<String>,
+    /// A `run` or `preview` job's values for `var()`: `dre run --var=<name>=<value>` each.
+    #[serde(default)]
+    pub vars: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -204,6 +207,9 @@ impl Executor {
         if let Some(bad) = names.iter().find(|r| r.starts_with('-')) {
             return Err(format!("refused job {}: bad report {bad}", job.id).into());
         }
+        if let Some(bad) = job.vars.keys().find(|k| k.is_empty() || k.contains('=')) {
+            return Err(format!("refused job {}: bad var {bad}", job.id).into());
+        }
         // A scheduled command must come from the analysts' own commit: files could add a schedule.
         if job.kind == Kind::Scheduled && !job.files.is_empty() {
             return Err(format!("refused job {}: a scheduled job carries no files", job.id).into());
@@ -250,6 +256,9 @@ impl Executor {
                 let mut a: Vec<String> = ["run", "--select", &report].map(Into::into).into();
                 if let (Some(set), Kind::Reproduce) = (&job.set, job.kind) {
                     a.extend(["--set".into(), set.clone()]);
+                }
+                if matches!(job.kind, Kind::Preview | Kind::Run) {
+                    a.extend(job.vars.iter().map(|(k, v)| format!("--var={k}={v}")));
                 }
                 if matches!(job.kind, Kind::Preview | Kind::Reproduce) {
                     a.push("--no-deliver".into());

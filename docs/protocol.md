@@ -53,6 +53,8 @@ job when one did. Once Cloud hands a job out it belongs to this agent.
 - `files`: written into the checkout before `dre` runs. Paths are relative to the project
   root; an absolute path, `..`, anything under `.git/` or a path through a symlink leading out
   of the checkout fails the job.
+- `vars` (optional, `run` and `preview`): values for `var()`, `{"as_of": "2026-10-31"}`; each
+  becomes `--var=<name>=<value>` after `--select`. A name that is empty or holds `=` fails the job.
 - `report` must not start with `-`. A `validate` job has `reports` (a non-empty list of names,
   none starting with `-`) and no `report`; the agent refuses the job otherwise.
 

@@ -113,6 +113,41 @@ fn a_run_delivers_and_reports_metadata_only() {
 }
 
 #[test]
+fn a_run_passes_its_vars_to_dre_and_refuses_a_bad_name() {
+    let fake = FakeCloud::start();
+    let p = project();
+    let log = p.dir.path().join("dre.log");
+    let mut j = job(
+        "job_v",
+        "run",
+        &p,
+        &format!("log: {}\nmode: ok\n", log.display()),
+    );
+    j["vars"] = serde_json::json!({"as_of": "2026-10-31", "region": "EMEA"});
+    fake.queue(j);
+    let mut bad = job("job_b", "run", &p, "mode: ok\n");
+    bad["vars"] = serde_json::json!({"a=b": "1"});
+    fake.queue(bad);
+
+    assert!(serve_one(&cloud(&fake), &executor()).unwrap());
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains(
+            "args=run --select ar_aging_emea --var=as_of=2026-10-31 --var=region=EMEA --target-path target\n"
+        ),
+        "{log}"
+    );
+
+    assert!(serve_one(&cloud(&fake), &executor()).unwrap());
+    let result = fake.posts_to("/agent/jobs/job_b/result")[0].json();
+    assert_eq!(result["outcome"], "failed");
+    assert!(
+        result["error"].as_str().unwrap().contains("bad var"),
+        "{result}"
+    );
+}
+
+#[test]
 fn a_preview_over_the_cap_sends_no_outputs_and_fails() {
     let fake = FakeCloud::start();
     let p = project();
